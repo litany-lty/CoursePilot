@@ -72,11 +72,12 @@
     <td><b>可编辑、可搜索的文稿</b><br><img src="website/screenshots/transcript.webp" alt="跟随播放的逐句文稿"></td>
   </tr>
   <tr>
+    <td><b>课程知识：跨视频合并的知识点</b><br><img src="website/screenshots/concepts.webp" alt="课程知识页：9 个主题、17 个知识点、下一步复习建议"></td>
     <td><b>学习面板：热力图与每门课进度</b><br><img src="website/screenshots/dashboard.webp" alt="学习面板：今日学习、学习热力图和各课程进度"></td>
-    <td><b>课程库</b><br><img src="website/screenshots/library.webp" alt="课程库首页：继续学习和全部课程"></td>
   </tr>
   <tr>
-    <td colspan="2"><b>夜间模式</b><br><img src="website/screenshots/dark-mode.webp" alt="深色主题下的学习工作台"></td>
+    <td><b>课程库</b><br><img src="website/screenshots/library.webp" alt="课程库首页：继续学习和全部课程"></td>
+    <td><b>夜间模式</b><br><img src="website/screenshots/dark-mode.webp" alt="深色主题下的学习工作台"></td>
   </tr>
 </table>
 
