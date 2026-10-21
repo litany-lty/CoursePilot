@@ -38,8 +38,8 @@ Create `course-ai/src-tauri/icons/icon-master.svg` with this exact content:
 Run:
 
 ```bash
-git -C '/Users/yulang/projects/ai 视频学习' add 'course-ai/src-tauri/icons/icon-master.svg'
-git -C '/Users/yulang/projects/ai 视频学习' commit -m 'design(icon): add course-ai icon master svg'
+git -C '<repo-root>' add 'course-ai/src-tauri/icons/icon-master.svg'
+git -C '<repo-root>' commit -m 'design(icon): add course-ai icon master svg'
 ```
 
 Expected: a commit that adds only the new SVG source asset.
@@ -60,7 +60,7 @@ Run:
 
 ```bash
 rm -rf /tmp/course-ai-icon-check
-CI=true pnpm --dir '/Users/yulang/projects/ai 视频学习/course-ai' tauri icon '/Users/yulang/projects/ai 视频学习/course-ai/src-tauri/icons/icon-master.svg' --output /tmp/course-ai-icon-check
+CI=true pnpm --dir '<repo-root>/course-ai' tauri icon '<repo-root>/course-ai/src-tauri/icons/icon-master.svg' --output /tmp/course-ai-icon-check
 ```
 
 Expected: `/tmp/course-ai-icon-check/` contains PNGs plus `icon.icns` and `icon.ico`.
@@ -120,7 +120,7 @@ Expected:
 Run:
 
 ```bash
-CI=true pnpm --dir '/Users/yulang/projects/ai 视频学习/course-ai' tauri icon '/Users/yulang/projects/ai 视频学习/course-ai/src-tauri/icons/icon-master.svg' --output '/Users/yulang/projects/ai 视频学习/course-ai/src-tauri/icons'
+CI=true pnpm --dir '<repo-root>/course-ai' tauri icon '<repo-root>/course-ai/src-tauri/icons/icon-master.svg' --output '<repo-root>/course-ai/src-tauri/icons'
 ```
 
 Expected: every tracked icon asset in `course-ai/src-tauri/icons/` is regenerated from the SVG source.
@@ -130,10 +130,10 @@ Expected: every tracked icon asset in `course-ai/src-tauri/icons/` is regenerate
 Run:
 
 ```bash
-file '/Users/yulang/projects/ai 视频学习/course-ai/src-tauri/icons/32x32.png'
-file '/Users/yulang/projects/ai 视频学习/course-ai/src-tauri/icons/128x128.png'
-file '/Users/yulang/projects/ai 视频学习/course-ai/src-tauri/icons/icon.png'
-git -C '/Users/yulang/projects/ai 视频学习' diff --stat
+file '<repo-root>/course-ai/src-tauri/icons/32x32.png'
+file '<repo-root>/course-ai/src-tauri/icons/128x128.png'
+file '<repo-root>/course-ai/src-tauri/icons/icon.png'
+git -C '<repo-root>' diff --stat
 ```
 
 Expected:
@@ -145,7 +145,7 @@ Expected:
 Run:
 
 ```bash
-git -C '/Users/yulang/projects/ai 视频学习' add \
+git -C '<repo-root>' add \
   'course-ai/src-tauri/icons/32x32.png' \
   'course-ai/src-tauri/icons/128x128.png' \
   'course-ai/src-tauri/icons/128x128@2x.png' \
@@ -162,7 +162,7 @@ git -C '/Users/yulang/projects/ai 视频学习' add \
   'course-ai/src-tauri/icons/icon.png' \
   'course-ai/src-tauri/icons/icon.icns' \
   'course-ai/src-tauri/icons/icon.ico'
-git -C '/Users/yulang/projects/ai 视频学习' commit -m 'design(icon): regenerate course-ai app icon set'
+git -C '<repo-root>' commit -m 'design(icon): regenerate course-ai app icon set'
 ```
 
 Expected: a commit that contains the regenerated Tauri icon set.

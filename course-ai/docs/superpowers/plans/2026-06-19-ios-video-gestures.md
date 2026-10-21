@@ -214,7 +214,7 @@ Run: `CI=true pnpm tauri ios build --target aarch64 --export-method debugging`
 
 - [ ] **Step 2: Install the IPA**
 
-Run: `xcrun devicectl device install app --device 00008027-000E149601EB002E "/Users/yulang/projects/ai 视频学习/course-ai/src-tauri/gen/apple/build/arm64/course-ai.ipa"`
+Run: `xcrun devicectl device install app --device <device-udid> "<repo-root>/course-ai/src-tauri/gen/apple/build/arm64/course-ai.ipa"`
 
 - [ ] **Step 3: Verify in the app**
 

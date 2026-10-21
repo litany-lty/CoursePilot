@@ -27,7 +27,7 @@ Options:
 Examples:
   pnpm ios:reinstall
   pnpm ios:reinstall -- --skip-build
-  pnpm ios:reinstall -- --device 5401A0DE-E78C-5F64-B08C-5A695AB0E672
+  pnpm ios:reinstall -- --device <device-udid>
 EOF
 }
 

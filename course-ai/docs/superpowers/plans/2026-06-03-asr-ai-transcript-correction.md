@@ -68,7 +68,7 @@ async fn store_raw_backup_persists_full_asr_snapshot() {
 }
 ```
 
-Run: `cd /Users/yulang/projects/ai 视频学习/course-ai/src-tauri && cargo test pipeline::asr::tests::store_raw_backup_persists_full_asr_snapshot -- --nocapture`  
+Run: `cd <repo-root>/course-ai/src-tauri && cargo test pipeline::asr::tests::store_raw_backup_persists_full_asr_snapshot -- --nocapture`  
 Expected: FAIL with `no such table: transcript_backups` or missing function errors.
 
 - [ ] **Step 2: Add the migration**
@@ -132,16 +132,16 @@ pub async fn store_raw_transcript_backup(
 
 - [ ] **Step 4: Run the focused test and the existing ASR tests**
 
-Run: `cd /Users/yulang/projects/ai 视频学习/course-ai/src-tauri && cargo test pipeline::asr::tests -- --nocapture`  
+Run: `cd <repo-root>/course-ai/src-tauri && cargo test pipeline::asr::tests -- --nocapture`  
 Expected: PASS, including the new backup test and existing `store_transcripts`-adjacent tests.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git -C /Users/yulang/projects/ai\ 视频学习/course-ai add \
+git -C <repo-root>/course-ai add \
   src-tauri/migrations/0007_transcript_backups.sql \
   src-tauri/src/pipeline/asr.rs
-git -C /Users/yulang/projects/ai\ 视频学习/course-ai commit -m "feat(asr): back up raw transcript snapshots"
+git -C <repo-root>/course-ai commit -m "feat(asr): back up raw transcript snapshots"
 ```
 
 ### Task 2: Add Transcript Correction Prompt, Parser, and Apply Logic
@@ -191,7 +191,7 @@ fn parse_corrections_rejects_timestamp_drift() {
 }
 ```
 
-Run: `cd /Users/yulang/projects/ai 视频学习/course-ai/src-tauri && cargo test llm::prompts::tests::transcript_correction_prompt_requires_compact_json_output pipeline::transcript_correction::tests::parse_corrections_rejects_timestamp_drift -- --nocapture`  
+Run: `cd <repo-root>/course-ai/src-tauri && cargo test llm::prompts::tests::transcript_correction_prompt_requires_compact_json_output pipeline::transcript_correction::tests::parse_corrections_rejects_timestamp_drift -- --nocapture`  
 Expected: FAIL with unresolved function/module errors.
 
 - [ ] **Step 2: Add the correction module and prompt**
@@ -293,17 +293,17 @@ async fn overwrite_transcript_texts_updates_transcript_text_reader() {
 }
 ```
 
-Run: `cd /Users/yulang/projects/ai 视频学习/course-ai/src-tauri && cargo test llm::prompts::tests::transcript_correction_prompt_requires_compact_json_output pipeline::transcript_correction::tests -- --nocapture`  
+Run: `cd <repo-root>/course-ai/src-tauri && cargo test llm::prompts::tests::transcript_correction_prompt_requires_compact_json_output pipeline::transcript_correction::tests -- --nocapture`  
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git -C /Users/yulang/projects/ai\ 视频学习/course-ai add \
+git -C <repo-root>/course-ai add \
   src-tauri/src/llm/prompts.rs \
   src-tauri/src/pipeline/mod.rs \
   src-tauri/src/pipeline/transcript_correction.rs
-git -C /Users/yulang/projects/ai\ 视频学习/course-ai commit -m "feat(ai): add transcript correction pipeline"
+git -C <repo-root>/course-ai commit -m "feat(ai): add transcript correction pipeline"
 ```
 
 ### Task 3: Resolve the First Usable LLM Profile and Wire Correction into the ASR Stage
@@ -346,7 +346,7 @@ fn asr_done_message_mentions_raw_transcript_when_no_provider_exists() {
 }
 ```
 
-Run: `cd /Users/yulang/projects/ai 视频学习/course-ai/src-tauri && cargo test commands::ai::tests::first_available_provider_skips_profiles_without_keys pipeline::tests::asr_done_message_mentions_raw_transcript_when_no_provider_exists -- --nocapture`  
+Run: `cd <repo-root>/course-ai/src-tauri && cargo test commands::ai::tests::first_available_provider_skips_profiles_without_keys pipeline::tests::asr_done_message_mentions_raw_transcript_when_no_provider_exists -- --nocapture`  
 Expected: FAIL with missing helper/test names.
 
 - [ ] **Step 2: Implement first-usable-profile lookup in `commands/ai.rs`**
@@ -419,16 +419,16 @@ let final_message = match crate::commands::ai::first_available_provider_for_db(&
 
 - [ ] **Step 4: Run targeted tests plus the existing pipeline/AI suites**
 
-Run: `cd /Users/yulang/projects/ai 视频学习/course-ai/src-tauri && cargo test commands::ai::tests pipeline::tests pipeline::asr::tests -- --nocapture`  
+Run: `cd <repo-root>/course-ai/src-tauri && cargo test commands::ai::tests pipeline::tests pipeline::asr::tests -- --nocapture`  
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git -C /Users/yulang/projects/ai\ 视频学习/course-ai add \
+git -C <repo-root>/course-ai add \
   src-tauri/src/commands/ai.rs \
   src-tauri/src/pipeline/mod.rs
-git -C /Users/yulang/projects/ai\ 视频学习/course-ai commit -m "feat(pipeline): auto-correct ASR transcripts when llm is configured"
+git -C <repo-root>/course-ai commit -m "feat(pipeline): auto-correct ASR transcripts when llm is configured"
 ```
 
 ### Task 4: End-to-End Verification and Diff Hygiene
@@ -445,7 +445,7 @@ git -C /Users/yulang/projects/ai\ 视频学习/course-ai commit -m "feat(pipelin
 Run:
 
 ```bash
-cd /Users/yulang/projects/ai\ 视频学习/course-ai/src-tauri
+cd <repo-root>/course-ai/src-tauri
 cargo test pipeline::asr::tests -- --nocapture
 cargo test pipeline::transcript_correction::tests -- --nocapture
 cargo test commands::ai::tests -- --nocapture
@@ -459,7 +459,7 @@ Expected: all targeted suites PASS.
 Run:
 
 ```bash
-cd /Users/yulang/projects/ai\ 视频学习/course-ai/src-tauri
+cd <repo-root>/course-ai/src-tauri
 cargo test -- --nocapture
 ```
 
@@ -470,8 +470,8 @@ Expected: PASS, or only pre-existing environment skips such as missing local whi
 Run:
 
 ```bash
-git -C /Users/yulang/projects/ai\ 视频学习/course-ai diff --check
-git -C /Users/yulang/projects/ai\ 视频学习/course-ai status --short
+git -C <repo-root>/course-ai diff --check
+git -C <repo-root>/course-ai status --short
 ```
 
 Expected:
@@ -481,14 +481,14 @@ Expected:
 - [ ] **Step 4: Commit the final polish if verification changed code**
 
 ```bash
-git -C /Users/yulang/projects/ai\ 视频学习/course-ai add \
+git -C <repo-root>/course-ai add \
   src-tauri/migrations/0007_transcript_backups.sql \
   src-tauri/src/commands/ai.rs \
   src-tauri/src/llm/prompts.rs \
   src-tauri/src/pipeline/asr.rs \
   src-tauri/src/pipeline/mod.rs \
   src-tauri/src/pipeline/transcript_correction.rs
-git -C /Users/yulang/projects/ai\ 视频学习/course-ai commit -m "test: verify transcript auto-correction flow"
+git -C <repo-root>/course-ai commit -m "test: verify transcript auto-correction flow"
 ```
 
 ## Self-Review
