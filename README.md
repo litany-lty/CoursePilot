@@ -17,7 +17,7 @@
 </div>
 
 <p align="center">
-  <img src="website/screenshots/workbench-overview.webp" alt="快学 学习工作台：左边看课，右边是 AI 生成的整体摘要、带时间戳的核心要点和章节时间线" width="100%">
+  <img src="website/screenshots/workbench-overview.webp" alt="快学 学习工作台：左边播放课程，右侧工具面板可在练习题、课件、脑图、片段和搜索之间切换" width="100%">
 </p>
 
 一门网课三小时，真正能记住的有多少？
@@ -81,7 +81,7 @@
   </tr>
 </table>
 
-<sub>截图里的课程是 B 站公开课「花生十三 · 资料分析」，所有内容均由 快学 自动生成。</sub>
+<sub>截图中的课程画面已做模糊处理，界面与生成内容均为 快学 实际运行效果。</sub>
 
 ## 🚀 下载安装
 
