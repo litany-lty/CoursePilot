@@ -65,23 +65,22 @@
   </tr>
   <tr>
     <td><b>脑图</b><br><img src="website/screenshots/mindmap.webp" alt="AI 生成的整节课脑图"></td>
-    <td><b>图文笔记（含速查表）</b><br><img src="website/screenshots/notes.webp" alt="AI 生成的图文笔记，带速查表和可点击时间戳"></td>
+    <td><b>图文笔记，正文内嵌可点时间戳</b><br><img src="website/screenshots/notes.webp" alt="AI 生成的分节笔记，正文内嵌可点击的时间戳"></td>
   </tr>
   <tr>
     <td><b>练习题，答完进复习</b><br><img src="website/screenshots/quiz.webp" alt="根据课程内容生成的练习题"></td>
     <td><b>可编辑、可搜索的文稿</b><br><img src="website/screenshots/transcript.webp" alt="跟随播放的逐句文稿"></td>
   </tr>
   <tr>
-    <td><b>课程知识：跨视频合并的知识点</b><br><img src="website/screenshots/concepts.webp" alt="课程知识页：主题、知识点和下一步复习建议"></td>
     <td><b>学习面板：热力图与每门课进度</b><br><img src="website/screenshots/dashboard.webp" alt="学习面板：今日学习、学习热力图和各课程进度"></td>
+    <td><b>课程库</b><br><img src="website/screenshots/library.webp" alt="课程库首页：继续学习和全部课程"></td>
   </tr>
   <tr>
-    <td><b>课程库</b><br><img src="website/screenshots/library.webp" alt="课程库首页：继续学习和全部课程"></td>
-    <td><b>夜间模式</b><br><img src="website/screenshots/dark-mode.webp" alt="深色主题下的学习工作台"></td>
+    <td colspan="2"><b>夜间模式</b><br><img src="website/screenshots/dark-mode.webp" alt="深色主题下的学习工作台"></td>
   </tr>
 </table>
 
-<sub>截图中的课程画面已做模糊处理，界面与生成内容均为 快学 实际运行效果。</sub>
+<sub>截图中的课程为浙江大学公开课《王阳明心学》，界面与生成内容均为 快学 实际运行效果。</sub>
 
 ## 🚀 下载安装
 

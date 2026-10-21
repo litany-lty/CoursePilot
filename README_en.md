@@ -67,23 +67,22 @@ A three-hour lecture — how much do you actually remember?
   </tr>
   <tr>
     <td><b>Mind map</b><br><img src="website/screenshots/mindmap.webp" alt="AI-generated mind map of the lecture"></td>
-    <td><b>Illustrated notes with a cheat sheet</b><br><img src="website/screenshots/notes.webp" alt="AI-generated notes with a table and clickable timestamps"></td>
+    <td><b>Sectioned notes with inline timestamps</b><br><img src="website/screenshots/notes.webp" alt="AI-generated notes with clickable timestamps embedded in the text"></td>
   </tr>
   <tr>
     <td><b>Quizzes that feed spaced repetition</b><br><img src="website/screenshots/quiz.webp" alt="Quiz generated from the lecture content"></td>
     <td><b>Editable, searchable transcript</b><br><img src="website/screenshots/transcript.webp" alt="Transcript that follows playback"></td>
   </tr>
   <tr>
-    <td><b>Course knowledge across videos</b><br><img src="website/screenshots/concepts.webp" alt="Course knowledge page: topics, knowledge points, and what to review next"></td>
     <td><b>Dashboard: heatmap and course progress</b><br><img src="website/screenshots/dashboard.webp" alt="Dashboard with study heatmap and per-course progress"></td>
+    <td><b>Course library</b><br><img src="website/screenshots/library.webp" alt="Course library with continue-learning cards"></td>
   </tr>
   <tr>
-    <td><b>Course library</b><br><img src="website/screenshots/library.webp" alt="Course library with continue-learning cards"></td>
-    <td><b>Dark mode</b><br><img src="website/screenshots/dark-mode.webp" alt="Workbench in dark mode"></td>
+    <td colspan="2"><b>Dark mode</b><br><img src="website/screenshots/dark-mode.webp" alt="Workbench in dark mode"></td>
   </tr>
 </table>
 
-<sub>Course video frames in the screenshots are blurred; the UI and generated content are real output from 快学.</sub>
+<sub>The course shown is the Zhejiang University open course “Wang Yangming's School of Mind”; the UI and generated content are real output from 快学.</sub>
 
 ## 🚀 Download
 
