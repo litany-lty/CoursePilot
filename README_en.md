@@ -26,6 +26,16 @@ A three-hour lecture — how much do you actually remember?
 
 > The app ships with both Chinese and English UIs (**Settings → Appearance → Language**). The screenshots below show the Chinese UI.
 
+> **📌 Origin & attribution**
+>
+> This project is a derivative work based on [**wansui976/CoursePilot**](https://github.com/wansui976/CoursePilot). It is not an original project.
+>
+> - **Original author**: [wansui976](https://github.com/wansui976)
+> - **Original repository**: <https://github.com/wansui976/CoursePilot>
+> - **Original license**: MIT
+>
+> Development continues on top of the original codebase. The original copyright notice is retained under the MIT license; see [NOTICE](./NOTICE) for full attribution.
+
 ## ✨ Highlights
 
 - 🎬 **One lecture, a full study kit** — chapters, overview, illustrated notes, mind map, quiz, and knowledge points, all generated automatically, editable, and exportable.
@@ -264,3 +274,5 @@ In **Settings → Slides / OCR**, choose "DeepSeek Vision (AI)" and fill in the 
 ## License
 
 [MIT](./LICENSE)
+
+Copyright in the original project [wansui976/CoursePilot](https://github.com/wansui976/CoursePilot) belongs to [wansui976](https://github.com/wansui976). Copyright in the additions and modifications of this derivative work belongs to 快学 (KuaiXue). See [NOTICE](./NOTICE) for full attribution.

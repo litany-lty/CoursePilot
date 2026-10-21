@@ -24,6 +24,16 @@
 
 快学 就是为这个问题而生的。不管是 B 站上的公开课、学校的录屏回放，还是硬盘里囤了好久的培训视频，丢进来就自动走完「转写 → 纠错 → 整理 → 出题」，最后用知识点和间隔复习帮你把它记牢。
 
+> **📌 来源与署名**
+>
+> 本项目是 [**wansui976/CoursePilot**](https://github.com/wansui976/CoursePilot) 的二次开发版本，并非原创项目。
+>
+> - **原作者**：[wansui976](https://github.com/wansui976)
+> - **原仓库**：<https://github.com/wansui976/CoursePilot>
+> - **原始许可证**：MIT
+>
+> 本项目在原始代码基础上继续开发，遵循 MIT 协议并保留原作者的版权声明，完整署名见 [NOTICE](./NOTICE)。
+
 ## ✨ 亮点
 
 - 🎬 **一节课变成一整套资料**：章节、概览、图文笔记、脑图、练习题、知识点，全部自动生成，随时可改、可导出。
@@ -262,3 +272,5 @@ cd src-tauri && cargo test   # 后端测试
 ## License
 
 [MIT](./LICENSE)
+
+原始项目 [wansui976/CoursePilot](https://github.com/wansui976/CoursePilot) 的版权归 [wansui976](https://github.com/wansui976) 所有；本二次开发版本中新增与修改部分的版权归 快学 (KuaiXue) 所有。完整署名见 [NOTICE](./NOTICE)。
