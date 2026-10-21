@@ -13,10 +13,19 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 type Registry = Arc<Mutex<HashMap<String, PathBuf>>>;
+
+/// 限制同时活跃的本地流连接数，避免频繁 seek / 断连导致连接任务无界堆积。
+const MAX_CONCURRENT_STREAMS: usize = 128;
+/// 请求头与空闲读等待超时。
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// 单个数据块写超时：WKWebView 频繁 seek 时可能挂起旧连接而不立即关闭，超时即回收。
+const CHUNK_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct MediaServer {
@@ -26,7 +35,18 @@ pub struct MediaServer {
 
 impl MediaServer {
     pub fn register(&self, id: &str, path: PathBuf) {
-        self.registry.lock().unwrap().insert(id.to_string(), path);
+        self.registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), path);
+    }
+
+    /// 撤销已注册的视频路径（删除、移入回收站、清理或路径变更时调用）。
+    pub fn unregister(&self, id: &str) {
+        self.registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
     }
 
     pub fn url(&self, id: &str) -> String {
@@ -39,6 +59,7 @@ pub async fn start() -> std::io::Result<MediaServer> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS));
     let server = MediaServer {
         port,
         registry: registry.clone(),
@@ -46,7 +67,11 @@ pub async fn start() -> std::io::Result<MediaServer> {
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let reg = registry.clone();
+            let sem = limiter.clone();
             tokio::spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return;
+                };
                 let _ = handle(stream, reg).await;
             });
         }
@@ -55,11 +80,16 @@ pub async fn start() -> std::io::Result<MediaServer> {
 }
 
 async fn handle(mut stream: TcpStream, registry: Registry) -> std::io::Result<()> {
-    // 读取请求头（到 \r\n\r\n 为止；头部很小）。
+    let _ = stream.set_nodelay(true);
+    // 读取请求头（到 \r\n\r\n 为止；头部很小，带超时防连接悬挂）。
     let mut buf = Vec::new();
     let mut tmp = [0_u8; 1024];
     loop {
-        let n = stream.read(&mut tmp).await?;
+        let n = match tokio::time::timeout(HEADER_READ_TIMEOUT, stream.read(&mut tmp)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Ok(()),
+        };
         if n == 0 {
             return Ok(());
         }
@@ -116,7 +146,7 @@ async fn handle(mut stream: TcpStream, registry: Registry) -> std::io::Result<()
          Content-Type: {ct}\r\n\
          Accept-Ranges: bytes\r\n\
          Content-Length: {len}\r\n\
-         Cache-Control: no-store\r\n\
+         Cache-Control: private, max-age=3600\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Connection: close\r\n",
         ct = content_type(&path),
@@ -135,15 +165,16 @@ async fn handle(mut stream: TcpStream, registry: Registry) -> std::io::Result<()
 
     file.seek(std::io::SeekFrom::Start(start)).await?;
     let mut remaining = len;
-    let mut chunk = vec![0_u8; 64 * 1024];
+    let mut chunk = vec![0_u8; 256 * 1024];
     while remaining > 0 {
         let want = remaining.min(chunk.len() as u64) as usize;
         let n = file.read(&mut chunk[..want]).await?;
         if n == 0 {
             break;
         }
-        if stream.write_all(&chunk[..n]).await.is_err() {
-            break; // 客户端断开（seek 会断流），正常。
+        match tokio::time::timeout(CHUNK_WRITE_TIMEOUT, stream.write_all(&chunk[..n])).await {
+            Ok(Ok(())) => {}
+            _ => break, // 客户端断开或挂起旧流（seek 会断流），立即释放连接。
         }
         remaining -= n as u64;
     }

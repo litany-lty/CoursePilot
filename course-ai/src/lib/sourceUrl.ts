@@ -7,3 +7,15 @@ export function isBilibiliUrl(value: string) {
     return false;
   }
 }
+
+/** 链接是否为完整的 HTTP(S) 视频地址（含协议与有效主机名）。 */
+export function isValidHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.trim();
+    return host.length > 0 && (host.includes(".") || host === "localhost");
+  } catch {
+    return false;
+  }
+}

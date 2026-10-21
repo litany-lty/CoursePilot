@@ -83,12 +83,12 @@ describe("SettingsPanel", () => {
       return null;
     });
     mockIpc.settings.set.mockResolvedValue(undefined);
-    mockIpc.backup.create.mockReset().mockResolvedValue("/tmp/CoursePilot-backup.db");
+    mockIpc.backup.create.mockReset().mockResolvedValue("/tmp/快学-backup.db");
     mockIpc.secrets.set.mockResolvedValue(undefined);
     mockIpc.secrets.has.mockResolvedValue(false);
     pickDirectoryPathMock.mockResolvedValue("/data/user/0/dev.courseai.app.debug/storage");
     mockIpc.notify.mockReset().mockResolvedValue(undefined);
-    saveFileMock.mockReset().mockResolvedValue("/tmp/CoursePilot-backup.db");
+    saveFileMock.mockReset().mockResolvedValue("/tmp/快学-backup.db");
     shareFileMock.mockReset().mockResolvedValue(undefined);
     llmActionsMock.save.mockReset().mockResolvedValue(true);
     llmActionsMock.discard.mockReset();
@@ -137,7 +137,7 @@ describe("SettingsPanel", () => {
 
     fireEvent.click(toggle);
     await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "true"));
-    expect(localStorage.getItem("course-ai-reminder-enabled")).toBe("1");
+    expect(localStorage.getItem("quick-learning-reminder-enabled")).toBe("1");
     // 开启时立刻发一条确认通知，顺带触发系统权限询问。
     await waitFor(() => expect(mockIpc.notify).toHaveBeenCalled());
   });
@@ -348,21 +348,13 @@ describe("SettingsPanel", () => {
     expect(localStorage.getItem("slides-sensitivity")).toBe("auto");
   });
 
-  it("lets users choose the first accent color from a color picker", () => {
+  it("renders light, dark, and system appearance options without an accent color picker", () => {
     render(<SettingsPanel onClose={() => undefined} />);
 
-    const picker = screen.getByLabelText("自定义强调色");
-    const swatch = picker.parentElement?.querySelector("span") as HTMLElement;
-
-    expect(picker.parentElement).toHaveAttribute("title", "多色");
-    expect(swatch.style.background).toContain("conic-gradient");
-
-    fireEvent.change(picker, {
-      target: { value: "#123456" },
-    });
-
-    expect(localStorage.getItem("course-ai-accent")).toBe("custom");
-    expect(localStorage.getItem("course-ai-custom-accent")).toBe("#123456");
+    expect(screen.getByRole("button", { name: "浅色" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "深色" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "自动" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("自定义强调色")).not.toBeInTheDocument();
   });
 
   it("lets users choose DeepSeek Vision OCR and save model, base URL, and API key", async () => {

@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
+import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 import { RefreshCw } from "lucide-react";
 import { ExportMenu, type ExportItem } from "./ExportMenu";
 
@@ -13,21 +14,35 @@ export function PanelActions({
   regenerating,
   hasContent,
   stale,
+  confirmRegenerate = true,
+  regenerateTitle,
   exportItems = [],
   leading,
+  inline = false,
 }: {
   onRegenerate?: () => void;
   regenerating?: boolean;
   hasContent?: boolean;
   /** 这份内容是基于旧讲稿生成的（改过字幕、重跑过纠错、补认了课件文字）。 */
   stale?: boolean;
+  /** 调用方已有更具体的替换确认（如笔记的“永久替换”说明）时关闭这里的通用确认。 */
+  confirmRegenerate?: boolean;
+  regenerateTitle?: string;
   exportItems?: ExportItem[];
   leading?: ReactNode;
+  /** 内联嵌入顶部工具行，避免悬浮在右下角遮挡选项内容（#10）。 */
+  inline?: boolean;
 }) {
   const { t } = useTranslation();
   if (!leading && !onRegenerate && exportItems.length === 0) return null;
   return (
-    <div className="ca-workbench-panel-actions absolute bottom-3 right-3 z-10 flex items-center gap-1.5">
+    <div
+      className={
+        inline
+          ? "ca-workbench-panel-actions flex flex-none items-center gap-1.5"
+          : "ca-workbench-panel-actions absolute bottom-3 right-3 z-10 flex items-center gap-1.5"
+      }
+    >
       {/* 只标记、不自动重跑：重跑要花钱，跑不跑由用户决定。不标出来的话，这份内容
           讲的还是旧稿的事，界面上却看不出任何区别。 */}
       {stale && (
@@ -45,14 +60,27 @@ export function PanelActions({
       {onRegenerate && (
         <button
           type="button"
-          onClick={onRegenerate}
+          onClick={() => {
+            if (!hasContent || !confirmRegenerate) {
+              onRegenerate();
+              return;
+            }
+            void confirmDialog(t("panelActions.regenerateConfirm"), {
+              title: t("panelActions.regenerateConfirmTitle"),
+              kind: "warning",
+              okLabel: t("panelActions.regenerateConfirmAction"),
+              cancelLabel: t("panelActions.cancel"),
+            }).then((ok) => {
+              if (ok) onRegenerate();
+            });
+          }}
           disabled={regenerating}
           aria-label={hasContent ? t("panelActions.regenerate") : t("panelActions.generate")}
           title={
             stale
               ? t("panelActions.staleRegenerate")
               : hasContent
-                ? t("panelActions.regenerate")
+                ? (regenerateTitle ?? t("panelActions.regenerate"))
                 : t("panelActions.generate")
           }
           className={`${panelActionButtonClass} ${

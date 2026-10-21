@@ -1,13 +1,18 @@
 import { useTranslation } from "react-i18next";
-import { ClipboardList, LayoutDashboard, Library, Settings } from "lucide-react";
+import {
+  IconInkMillQueue,
+  IconShelfArchive,
+  IconStudioSlider,
+  IconStudyChronicle,
+} from "@/ui/icons/QuickLearningIcons";
 
 export type CompactTab = "courses" | "study" | "queue" | "settings";
 
-const TABS: { key: CompactTab; i18nKey: string; Icon: typeof Library }[] = [
-  { key: "courses", i18nKey: "bottomTab.courses", Icon: Library },
-  { key: "study", i18nKey: "bottomTab.study", Icon: LayoutDashboard },
-  { key: "queue", i18nKey: "bottomTab.queue", Icon: ClipboardList },
-  { key: "settings", i18nKey: "bottomTab.settings", Icon: Settings },
+const TABS: { key: CompactTab; i18nKey: string; Icon: typeof IconShelfArchive }[] = [
+  { key: "courses", i18nKey: "bottomTab.courses", Icon: IconShelfArchive },
+  { key: "study", i18nKey: "bottomTab.study", Icon: IconStudyChronicle },
+  { key: "queue", i18nKey: "bottomTab.queue", Icon: IconInkMillQueue },
+  { key: "settings", i18nKey: "bottomTab.settings", Icon: IconStudioSlider },
 ];
 
 /** 窄屏(compact/medium)常驻底部主导航。工作台全屏时由 Home 决定不渲染。 */

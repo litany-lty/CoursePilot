@@ -130,7 +130,7 @@ type AskRequest = {
   scope: AskScope;
 };
 
-const ASK_SCOPE_KEY = "course-ai-ask-scope";
+const ASK_SCOPE_KEY = "quick-learning-ask-scope";
 function readAskScope(): AskScope {
   try {
     return localStorage.getItem(ASK_SCOPE_KEY) === "course" ? "course" : "video";
@@ -149,7 +149,7 @@ function writeAskScope(scope: AskScope) {
 const ASK_HISTORY_LIMIT = 6;
 
 function historyKey(videoId: string, mode: RagMode) {
-  return `course-ai-rag-history:${videoId}:${mode}`;
+  return `quick-learning-rag-history:${videoId}:${mode}`;
 }
 
 function readSearchHistory(videoId: string, mode: RagMode): SearchHistoryEntry[] {
@@ -221,7 +221,7 @@ function writeAskHistory(videoId: string, history: AskTurn[]) {
 }
 
 function draftKey(videoId: string) {
-  return `course-ai-rag-draft:${videoId}:ask`;
+  return `quick-learning-rag-draft:${videoId}:ask`;
 }
 
 function readDraft(videoId: string): string {
@@ -896,11 +896,14 @@ function SearchTranscriptPanel({ videoId }: { videoId: string }) {
             ) : (
               <div className="space-y-1">
                 {entry.citations.map((c) => (
-                  <button
+                  <div
                     key={`${entry.id}-${c.video_id ?? ""}-${c.start_ms}-${c.index}`}
-                    onClick={() => jumpTo(c)}
-                    className="flex w-full items-start gap-2 rounded px-1.5 py-1 text-left text-xs hover:bg-[var(--surface-card-hover)]"
+                    className="flex items-start gap-1 rounded hover:bg-[var(--surface-card-hover)]"
                   >
+                    <button
+                      onClick={() => jumpTo(c)}
+                      className="flex min-w-0 flex-1 items-start gap-2 px-1.5 py-1 text-left text-xs"
+                    >
                     {/* 命中课件页时配一张缩略图：公式和板书看图比看 OCR 文本快得多。 */}
                     {c.slide_image && (
                       <SlideImage
@@ -925,7 +928,17 @@ function SearchTranscriptPanel({ videoId }: { videoId: string }) {
                       <span className="mr-1.5 text-primary">{formatMs(c.start_ms)}</span>
                       <span className="text-[var(--text-normal)]">{c.text}</span>
                     </span>
-                  </button>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={t("ragSearch.askAboutResult")}
+                      title={t("ragSearch.askAboutResult")}
+                      onClick={() => useInlineAsk.getState().askAbout(c.text, c.start_ms)}
+                      className="ca-touch-44 flex h-8 w-8 flex-none items-center justify-center rounded text-[var(--text-muted)] hover:text-[var(--accent-text)]"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
                 ))}
               </div>
             )}

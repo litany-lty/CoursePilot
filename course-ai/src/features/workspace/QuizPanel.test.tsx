@@ -19,6 +19,7 @@ const { mockIpc } = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/ipc", () => ({ ipc: mockIpc }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: vi.fn().mockResolvedValue(true) }));
 
 function renderQuizPanel() {
   const queryClient = new QueryClient({
@@ -329,5 +330,62 @@ describe("QuizPanel", () => {
     expect(await screen.findByText("外部更新的新题")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "显示答案" })).toBeInTheDocument();
     expect(screen.queryByText(/答案：/)).not.toBeInTheDocument();
+  });
+
+  it("auto-grades and reveals explanation when clicking a single-choice option", async () => {
+    mockIpc.ai.getQuiz.mockResolvedValue(
+      JSON.stringify([
+        {
+          type: "single",
+          stem: "水的化学式是什么？",
+          options: ["H2O", "CO2"],
+          answer: "H2O",
+          explanation: "水由两个氢原子和一个氧原子组成。",
+        },
+      ]),
+    );
+    renderQuizPanel();
+
+    const wrongOpt = await screen.findByRole("button", { name: /B\.\s*CO2/ });
+    fireEvent.click(wrongOpt);
+
+    expect(await screen.findByText(/水由两个氢原子和一个氧原子组成/)).toBeInTheDocument();
+    expect(screen.getByText("共 1 题，答对 0 题。")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /仅将错题加入复习/ })).toBeInTheDocument();
+  });
+
+  it("preserves rating and revealed state across unmount/remount within the same session (Q01)", async () => {
+    mockIpc.ai.getQuiz.mockResolvedValue(
+      JSON.stringify([
+        {
+          type: "single",
+          stem: "第一题",
+          options: ["正确项", "错误项"],
+          answer: "正确项",
+          explanation: "第一题解析",
+        },
+        {
+          type: "single",
+          stem: "第二题",
+          options: ["A", "B"],
+          answer: "A",
+        },
+      ]),
+    );
+    const { queryClient, unmount } = renderQuizPanel();
+
+    fireEvent.click(await screen.findByRole("button", { name: /A\.\s*正确项/ }));
+    expect(await screen.findByText("已评 1/2")).toBeInTheDocument();
+    expect(screen.getByText(/第一题解析/)).toBeInTheDocument();
+
+    unmount();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <QuizPanel videoId="video-1" />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("已评 1/2")).toBeInTheDocument();
+    expect(screen.getByText(/第一题解析/)).toBeInTheDocument();
   });
 });

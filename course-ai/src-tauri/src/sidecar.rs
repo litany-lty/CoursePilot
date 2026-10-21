@@ -171,6 +171,12 @@ mod tests {
                 .any(|value| value.as_str() == Some("binaries/yt-dlp")),
             "bundle.externalBin should include binaries/yt-dlp"
         );
+        assert!(
+            external_bin
+                .iter()
+                .any(|value| value.as_str() == Some("binaries/whisper-cli")),
+            "bundle.externalBin should include binaries/whisper-cli"
+        );
         assert_eq!(
             config.pointer("/bundle/macOS/hardenedRuntime"),
             Some(&serde_json::Value::Bool(false)),

@@ -80,8 +80,9 @@ describe("weeklyMs", () => {
 });
 
 describe("formatDuration", () => {
-  it("formats minutes and hours", () => {
+  it("formats minutes, sub-minute durations, and hours", () => {
     expect(formatDuration(0)).toBe("0 分钟");
+    expect(formatDuration(15_000)).toBe("不到 1 分钟");
     expect(formatDuration(90_000)).toBe("2 分钟");
     expect(formatDuration(3_600_000)).toBe("1 小时");
     expect(formatDuration(3_600_000 + 15 * 60_000)).toBe("1 小时 15 分");
@@ -89,6 +90,7 @@ describe("formatDuration", () => {
 
   it("uses English units and pluralization when requested", () => {
     expect(formatDuration(0, "en")).toBe("0 minutes");
+    expect(formatDuration(20_000, "en")).toBe("< 1 min");
     expect(formatDuration(60_000, "en")).toBe("1 minute");
     expect(formatDuration(3_600_000, "en")).toBe("1 hour");
     expect(formatDuration(3_600_000 + 15 * 60_000, "en")).toBe("1 hr 15 min");

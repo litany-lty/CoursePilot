@@ -148,4 +148,15 @@ describe("LlmSettingsPanel", () => {
     expect(name).toHaveValue(profile.name);
     await waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(false));
   });
+
+  it("adds a pre-filled profile when clicking a quick provider preset", async () => {
+    mockIpc.ai.getProfiles.mockResolvedValueOnce([]);
+    render(<LlmSettingsPanel />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "+ DeepSeek" }));
+
+    expect(screen.getByLabelText("配置名称")).toHaveValue("DeepSeek");
+    expect(screen.getByLabelText("Base URL")).toHaveValue("https://api.deepseek.com/v1");
+    expect(screen.getByLabelText("模型名")).toHaveValue("deepseek-chat");
+  });
 });

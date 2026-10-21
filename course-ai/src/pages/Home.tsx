@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { queries } from "@/lib/queries";
 import { qk } from "@/lib/queryKeys";
 import { useTranslation } from "react-i18next";
-import { ChevronLeft } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { onBackButtonPress } from "@tauri-apps/api/app";
 import { AppSidebar } from "@/features/shell/AppSidebar";
@@ -14,15 +14,17 @@ import { ConceptsPanel, type ConceptNavigationState } from "@/features/knowledge
 import { DevConsole } from "@/features/settings/DevConsole";
 import { SettingsPanel } from "@/features/settings/SettingsPanel";
 import { isSettingsCategory } from "@/features/settings/categories";
-import { TabsPanel } from "@/features/workspace/TabsPanel";
+import { TabsPanel, type StudyTabRequest } from "@/features/workspace/TabsPanel";
 import { WorkspaceLayout } from "@/features/workspace/WorkspaceLayout";
 import { ProcessingQueueView } from "@/features/library/ProcessingQueueView";
+import { PreprocessingDetails } from "@/features/library/PreprocessingDetails";
 import { useProcessingQueue } from "@/features/library/useProcessingQueue";
 import { CourseLibraryView } from "@/features/library/CourseLibraryView";
 import { useRecorrection } from "@/features/library/useRecorrection";
 import { VideoPlayer } from "@/features/player";
 import { BottomTabBar, type CompactTab } from "@/features/shell/BottomTabBar";
 import { ErrorNote } from "@/ui/ErrorNote";
+import { Button } from "@/ui/button";
 import {
   coarsePointer,
   useContainerPixelWidth,
@@ -32,18 +34,20 @@ import {
 import { ipc, type DueCard } from "@/lib/ipc";
 import type { AssistantAction, Video } from "@/lib/types";
 import { buildAssistantContext, reconcileAssistantAction } from "@/lib/assistantHome";
-import { displayTitle } from "@/lib/videoTitle";
+import { displayTitle, splitLeadingEpisodeNumber } from "@/lib/videoTitle";
+import { formatMs } from "@/lib/time";
 import { WATCHED_RATIO, readPlaybackProgress, writeLastVideoId } from "@/lib/playback";
 import { useStudyReminder } from "@/lib/useStudyReminder";
 import { isIOS, isTablet } from "@/lib/platform";
 import { usePlayer } from "@/stores/player";
+import { useReviewSession } from "@/stores/reviewSession";
 import { AssistantPanel } from "@/features/assistant/AssistantPanel";
 import { accentVars, useTheme } from "@/stores/theme";
 import { useAssistantUi } from "@/stores/assistant";
 import { useHomeRoute } from "@/app/homeRoute";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
-const SIDEBAR_COLLAPSED_KEY = "course-ai-sidebar-collapsed";
+const SIDEBAR_COLLAPSED_KEY = "quick-learning-sidebar-collapsed";
 
 type SidebarCollapsed = { library: boolean; workbench: boolean };
 
@@ -122,19 +126,18 @@ export function Home() {
   // 应用打开时的学习提醒（开启且今天有到期卡才发，每天至多一次）。
   useStudyReminder();
   const theme = useTheme((s) => s.effective);
-  const accent = useTheme((s) => s.accent);
-  const customAccent = useTheme((s) => s.customAccent);
   const toggleTheme = useTheme((s) => s.toggle);
-  // 强调色同时写到 <html>：经 Portal 挂到 body 的浮层（对话框、复习会话、菜单）不在
-  // .ca-app 里，只写 .ca-app 的话浮层里的 --accent 是未定义。
+  // 固定语义色同时写到 <html>：经 Portal 挂到 body 的浮层（对话框、复习会话、菜单）不在
+  // .ca-app 里，同步 data-theme 与语义色令牌以保持深浅色一致。
   useEffect(() => {
     const root = document.documentElement;
-    const vars = accentVars(accent, theme, customAccent);
+    root.dataset.theme = theme;
+    const vars = accentVars(theme);
     for (const [name, value] of Object.entries(vars)) root.style.setProperty(name, value);
     return () => {
       for (const name of Object.keys(vars)) root.style.removeProperty(name);
     };
-  }, [accent, theme, customAccent]);
+  }, [theme]);
   // 助手只有浮动一种形态，盖在内容上方，不占主区宽度；rail 按钮就是开/关。
   const assistantOpen = useAssistantUi((s) => s.open);
   const toggleAssistant = useAssistantUi((s) => s.toggle);
@@ -142,6 +145,17 @@ export function Home() {
   const [videoQuery, setVideoQuery] = useState("");
   // 统一侧栏折叠状态：分视图记忆（课程库 / 工作台）。
   const [sidebarCollapsed, setSidebarCollapsed] = useState<SidebarCollapsed>(readSidebarCollapsed);
+  // 全局导入：记录目标课程与一次性请求号；进入课程后由导入按钮消费并清空。
+  const [importRequest, setImportRequest] = useState<{
+    courseId: string;
+    token: number;
+  } | null>(null);
+  const importTokenRef = useRef(0);
+  // 片尾等入口的一次性学习面板跳转请求。
+  const [studyTabRequest, setStudyTabRequest] = useState<StudyTabRequest | null>(null);
+  const studyTabTokenRef = useRef(0);
+  // 复习会话临时离开后，播放器保留「返回复习」入口。
+  const pausedReview = useReviewSession((s) => s.paused);
   const queue = useProcessingQueue({ queueOpen, selectedCourseId });
   const { queuedVideos, forgetQueuedVideo } = queue;
   const setVideo = usePlayer((s) => s.setVideo);
@@ -202,9 +216,11 @@ export function Home() {
   const shellWide = bucket === "wide" && !stackedPortrait;
   const tabletWide = tabletDevice && shellWide;
   const isPhoneDevice = !shellWide;
-  // rail 常驻消耗 56px；宽栏只在展开时再占 256px，折叠时为 0。宽度总和喂给工作台布局。
+  // 展开侧栏占 232px（v2 §6.1）；折叠后换成 56px 图标栏。宽度喂给工作台布局。
   const sidebarWidth = shellWide
-    ? 56 + (sidebarCollapsed[selectedVideoId ? "workbench" : "library"] ? 0 : 256)
+    ? sidebarCollapsed[selectedVideoId ? "workbench" : "library"]
+      ? 56
+      : 232
     : 0;
   const workbenchAvailableWidth = Math.max(0, appPixelWidth - sidebarWidth);
   // 硬件返回键是「平台能力」（仅 Android 有），与布局宽度无关：用 UA 判平台，
@@ -213,6 +229,7 @@ export function Home() {
     typeof navigator !== "undefined" && /android/i.test(navigator.userAgent);
   const androidBackGuard = useRef(0);
   const [videoFullscreen, setVideoFullscreen] = useState(false);
+  const [workbenchPreprocessOpen, setWorkbenchPreprocessOpen] = useState(false);
   const returnToLibrary = useCallback(() => {
     setKnowledgeReturn(null);
     go({ view: "library", videoId: null });
@@ -370,9 +387,8 @@ export function Home() {
   // 跨视频跳转（课程级搜索点到本课程其它视频）：打开目标视频，
   // 具体 seek 由目标播放器加载完成后消费 pendingSeek。
   const pendingSeek = usePlayer((s) => s.pendingSeek);
-  // 助手要知道「播到哪儿了」，「跳到刚才那句」这类话才落得下去。
-  const playerMs = usePlayer((s) => s.currentMs);
-  const assistantContext = buildAssistantContext(selectedCourseId, selectedVideo, playerMs);
+  // 播放时钟隔离在播放器状态域：Home 不订阅 currentMs tick，助手发送消息时按需读取最新播放时刻。
+  const assistantContext = buildAssistantContext(selectedCourseId, selectedVideo, 0);
   useEffect(() => {
     if (pendingSeek && pendingSeek.videoId !== selectedVideoId) {
       openVideo(pendingSeek.videoId);
@@ -630,14 +646,34 @@ export function Home() {
     });
   }
 
+  /** 全局导入：先切到目标课程，再让该课程页的导入按钮展开菜单。 */
+  function importToCourse(courseId: string) {
+    importTokenRef.current += 1;
+    setImportRequest({ courseId, token: importTokenRef.current });
+    selectCourse(courseId);
+  }
+
+  /** 请求学习面板切到指定页签/工具；由 TabsPanel 消费后清空。 */
+  function requestStudyTab(
+    tab: StudyTabRequest["tab"],
+    moreView?: StudyTabRequest["moreView"],
+  ) {
+    studyTabTokenRef.current += 1;
+    setStudyTabRequest({ tab, moreView, token: studyTabTokenRef.current });
+  }
+
+  /** 从播放器回到仪表盘并自动恢复暂停的复习会话。 */
+  function returnToReview() {
+    useReviewSession.getState().requestResume();
+    openMainView("dashboard");
+  }
+
   // rail logo（library 态）回课程库首页：与「清除课程选择」同义，直接复用 clearCourseSelection。
 
-  function toggleQueue() {
-    // 用当前渲染的 queueOpen 求反，保留「再点收起」的切换语义。
-    const willOpen = !queueOpen;
+  function openQueue() {
     runAfterWorkspaceTransient(() => {
-      if (willOpen) setKnowledgeReturn(null);
-      go({ view: willOpen ? "queue" : "library", videoId: null });
+      setKnowledgeReturn(null);
+      go({ view: "queue", videoId: null });
     });
   }
 
@@ -663,18 +699,28 @@ export function Home() {
   function renderSelectedVideoWorkspace() {
     if (!selectedVideo) return null;
     // 本集在课程中的位置（从 1 起）；队列打开的跨课程视频不在当前列表里时为 0，不显示。
-    const videoPosition = videos.findIndex((video) => video.id === selectedVideo.id) + 1;
+    const videoIndex = videos.findIndex((video) => video.id === selectedVideo.id);
+    const videoPosition = videoIndex + 1;
+    const prevVideo = videoIndex > 0 ? videos[videoIndex - 1] : null;
+    const nextVideo =
+      videoIndex >= 0 && videoIndex < videos.length - 1 ? videos[videoIndex + 1] : null;
 
     return (
       <WorkspaceLayout
         videoId={selectedVideo.id}
         shellWide={shellWide}
         availableWidth={workbenchAvailableWidth}
-        panel={<TabsPanel videoId={selectedVideo.id} />}
+        panel={
+          <TabsPanel
+            videoId={selectedVideo.id}
+            tabRequest={studyTabRequest ?? undefined}
+            onRequestHandled={() => setStudyTabRequest(null)}
+          />
+        }
         player={
           <section aria-label={t("home.workbench")} className="ca-player-col">
             {!isPhoneDevice && (
-              <header className="ca-wb-head">
+              <header className="ca-wb-head" data-tauri-drag-region>
                 <div className="wb-title-row">
                   {knowledgeReturn && (
                     <button
@@ -703,6 +749,38 @@ export function Home() {
                           <>
                             <span aria-hidden="true">·</span>
                             <span>{t("home.episodeOf", { index: videoPosition, total: videos.length })}</span>
+                            {videos.length > 1 && (
+                              <span className="ml-1 inline-flex items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  disabled={!prevVideo}
+                                  onClick={() => prevVideo && openVideo(prevVideo.id)}
+                                  aria-label={t("home.prevEpisode", "上一集")}
+                                  title={
+                                    prevVideo
+                                      ? `${t("home.prevEpisode", "上一集")}：${displayTitle(prevVideo.title)}`
+                                      : t("home.prevEpisode", "上一集")
+                                  }
+                                  className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] transition hover:bg-[var(--surface-card-hover)] hover:text-[var(--text-strong)] disabled:pointer-events-none disabled:opacity-35"
+                                >
+                                  <ChevronLeft className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!nextVideo}
+                                  onClick={() => nextVideo && openVideo(nextVideo.id)}
+                                  aria-label={t("home.nextEpisode", "下一集")}
+                                  title={
+                                    nextVideo
+                                      ? `${t("home.nextEpisode", "下一集")}：${displayTitle(nextVideo.title)}`
+                                      : t("home.nextEpisode", "下一集")
+                                  }
+                                  className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] transition hover:bg-[var(--surface-card-hover)] hover:text-[var(--text-strong)] disabled:pointer-events-none disabled:opacity-35"
+                                >
+                                  <ChevronRight className="h-3.5 w-3.5" />
+                                </button>
+                              </span>
+                            )}
                           </>
                         )}
                       </div>
@@ -711,8 +789,46 @@ export function Home() {
                       {displayTitle(selectedVideo.title)}
                     </h1>
                   </div>
+                  <div className="ml-auto flex flex-none items-center gap-2">
+                    {(queuedVideos.some((item) => item.id === selectedVideo.id) ||
+                      selectedVideo.processed_status !== "done") && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="ca-touch-44 flex-none"
+                        onClick={() => setWorkbenchPreprocessOpen(true)}
+                      >
+                        {t("home.preprocessViewProgress")}
+                      </Button>
+                    )}
+                    {pausedReview && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="ca-touch-44 flex-none"
+                        onClick={returnToReview}
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                        {t("home.backToReview")}
+                      </Button>
+                    )}
+                  </div>
                 </div>
               </header>
+            )}
+            {workbenchPreprocessOpen && (
+              <PreprocessingDetails
+                key={selectedVideo.id}
+                title={selectedCourse?.name ?? displayTitle(selectedVideo.title)}
+                videos={videos.length > 0 ? videos : [selectedVideo]}
+                initialVideoId={selectedVideo.id}
+                queue={queue}
+                onClose={() => setWorkbenchPreprocessOpen(false)}
+                onOpenVideo={(id) => {
+                  setWorkbenchPreprocessOpen(false);
+                  if (id !== selectedVideo.id) openVideo(id);
+                }}
+              />
             )}
             <div className="ca-stage-wrap">
               {isPhoneDevice && (
@@ -724,6 +840,16 @@ export function Home() {
                   aria-label={knowledgeReturn ? t("home.backToConcept", { name: knowledgeReturn.navigationState.conceptName }) : t("nav.back")}
                 >
                   <ChevronLeft className="h-5 w-5" />
+                </button>
+              )}
+              {isPhoneDevice && pausedReview && (
+                <button
+                  type="button"
+                  className="ca-review-fab"
+                  onClick={returnToReview}
+                >
+                  <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                  {t("home.backToReview")}
                 </button>
               )}
               <div className="ca-stage">
@@ -741,14 +867,77 @@ export function Home() {
                     videoId={selectedVideo.id}
                     immersive={isIOS()}
                     onFullscreenChange={setVideoFullscreen}
+                    onNextEpisode={
+                      nextVideo ? () => openVideo(nextVideo.id) : undefined
+                    }
+                    onOpenPractice={() => requestStudyTab("more", "quiz")}
                   />
                 ) : (
-                  <div className="flex h-full items-center justify-center bg-black text-sm text-white/40">
+                  <div className="flex aspect-video w-full items-center justify-center bg-black text-sm text-white/40">
                     {t("home.preparing")}
                   </div>
                 )}
               </div>
             </div>
+            {!isPhoneDevice && videos.length > 0 && (
+              <div
+                aria-label={t("home.courseVideos")}
+                className="min-h-0 flex-1 overflow-y-auto border-t border-[var(--border-faint)] bg-[color-mix(in_srgb,var(--bg-app)_88%,transparent)] px-4 py-2.5 [mask-image:linear-gradient(to_bottom,#000_0%,#000_calc(100%-16px),transparent_100%)]"
+              >
+                <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold text-[var(--text-muted)]">
+                  <span>{t("home.episodePicker")}</span>
+                  <span className="tabular-nums">{t("home.videoCount", { count: videos.length })}</span>
+                </div>
+                <div className="space-y-0.5">
+                  {videos.map((item, idx) => {
+                    const progress = readPlaybackProgress(item.id);
+                    const watched = progress.ratio >= WATCHED_RATIO;
+                    const current = item.id === selectedVideo.id;
+                    const durationMs =
+                      item.duration_ms ??
+                      (progress.durationSec ? Math.round(progress.durationSec * 1000) : null);
+                    const { indexLabel, cleanTitle } = splitLeadingEpisodeNumber(item.title, idx);
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        aria-current={current ? "true" : undefined}
+                        onClick={() => {
+                          if (!current) openVideo(item.id);
+                        }}
+                        className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                          current
+                            ? "bg-[var(--accent-weak)] font-semibold text-[var(--accent-text)]"
+                            : "text-[var(--text-normal)] hover:bg-[var(--surface-card-hover)]"
+                        }`}
+                      >
+                        <span className="w-5 flex-none text-right font-mono text-[11px] tabular-nums text-[var(--text-faint)]">
+                          {indexLabel}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate">
+                          {cleanTitle}
+                        </span>
+                        {watched ? (
+                          <Check
+                            className="h-3.5 w-3.5 flex-none text-[var(--accent-text)]"
+                            aria-label={t("home.episodeWatched")}
+                          />
+                        ) : progress.ratio > 0 ? (
+                          <span className="flex-none text-[11px] tabular-nums text-[var(--accent-text)]">
+                            {Math.round(progress.ratio * 100)}%
+                          </span>
+                        ) : null}
+                        {durationMs != null && durationMs > 0 && (
+                          <span className="flex-none font-mono text-[11px] tabular-nums text-[var(--text-faint)]">
+                            {formatMs(durationMs)}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </section>
         }
       />
@@ -761,6 +950,7 @@ export function Home() {
       <CourseSidebar
         selectedCourseId={selectedCourseId}
         onSelect={selectCourse}
+        onPreprocessCourse={(id) => void queue.startCourseProcessing(id)}
         onClearSelection={clearCourseSelection}
         onOpenRecycleBin={() => openMainView("recycle")}
         onTransientCloseChange={registerTransientClose}
@@ -821,6 +1011,84 @@ export function Home() {
                 ? "courselist"
                 : "library";
 
+  // 展开态侧栏只有一个目的地高亮；设置详情与开发者工具都归属设置。
+  const sidebarActive =
+    showSettings || showDevConsole
+      ? "settings"
+      : showRecycleBin
+        ? "recycle"
+        : showDashboard
+          ? "dashboard"
+          : queueOpen
+            ? "queue"
+            : "library";
+
+  const fallbackCourseId = selectedCourseId ?? courses[0]?.id ?? null;
+  const { data: fallbackCourseVideos = [] } = useQuery({
+    ...queries.videos(fallbackCourseId),
+    enabled: Boolean(
+      !selectedCourseId &&
+        fallbackCourseId &&
+        typeof ipc.videos?.list === "function",
+    ),
+  });
+  // v3 §5.1：背景使用已有本地课程封面／缩略图，随课程切换更换一次，保持色块与内容有联系。
+  const backdropVideoId =
+    videos[0]?.id ?? selectedVideo?.id ?? fallbackCourseVideos[0]?.id ?? null;
+  const { data: backdropCoverBytes } = useQuery({
+    queryKey: [...qk.videoCover(backdropVideoId ?? ""), "internal"] as const,
+    queryFn: () => ipc.videos.cover(backdropVideoId!, true),
+    staleTime: Infinity,
+    gcTime: 30 * 60_000,
+    retry: false,
+    enabled: Boolean(backdropVideoId && typeof ipc.videos?.cover === "function"),
+  });
+  const [backdropCoverUrl, setBackdropCoverUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!backdropCoverBytes) {
+      setBackdropCoverUrl(null);
+      return;
+    }
+    const bytes = new Uint8Array(backdropCoverBytes);
+    if (bytes.byteLength === 0) {
+      setBackdropCoverUrl(null);
+      return;
+    }
+    const objectUrl = URL.createObjectURL(
+      new Blob([bytes], { type: "image/jpeg" }),
+    );
+    setBackdropCoverUrl(objectUrl);
+    return () => {
+      URL.revokeObjectURL(objectUrl);
+      setBackdropCoverUrl(null);
+    };
+  }, [backdropCoverBytes]);
+
+  const handleAppMouseDown = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || event.detail !== 1) return;
+    const target = event.target as HTMLElement | null;
+    if (!target) return;
+    if (
+      target.closest(
+        'button, input, textarea, select, a, label, [role="button"], [role="tab"], [role="slider"], [role="menuitem"], [role="switch"], [role="combobox"], [contenteditable="true"], .ca-seg, .ca-study-tabs, [data-no-drag]',
+      )
+    ) {
+      return;
+    }
+    if (
+      target.closest(
+        ".ca-topbar, .ca-view-header, .ca-wb-head, .ca-brand, .ca-rail, .ca-study-tabs-band, [data-tauri-drag-region]",
+      )
+    ) {
+      event.preventDefault();
+      try {
+        void getCurrentWindow().startDragging();
+      } catch {
+        // 非 Tauri 宿主环境（如测试/浏览器预览）忽略
+      }
+    }
+  }, []);
+
   return (
     <div
       ref={appRef}
@@ -830,50 +1098,78 @@ export function Home() {
       data-shell={isPhoneDevice ? "stacked" : "sidebar"}
       data-view={isWorkbenchView || (!isPhoneDevice && inVideoSession) ? "workbench" : "library"}
       data-sidebar={isPhoneDevice ? undefined : sidebarIsCollapsed ? "collapsed" : "expanded"}
-      style={accentVars(accent, theme, customAccent) as CSSProperties}
+      data-video-fullscreen={videoFullscreen ? "true" : undefined}
+      style={accentVars(theme) as CSSProperties}
       className="ca-app"
+      onMouseDown={handleAppMouseDown}
     >
-      {isPhoneDevice ? null : (
-        <>
-          <AppRail
-            view={sidebarView}
-            sidebarExpanded={!sidebarIsCollapsed}
-            onExpandSidebar={() => toggleSidebarCollapsed()}
-            queueOpen={queueOpen}
-            queueCount={queuedVideos.length}
-            onToggleQueue={toggleQueue}
-            onOpenDashboard={() => openMainView("dashboard")}
-            assistantActive={assistantOpen}
-            onToggleAssistant={toggleAssistant}
-            theme={theme}
-            themeToggleLabel={themeToggleLabel}
-            onToggleTheme={toggleTheme}
-            onOpenRecycleBin={() => openMainView("recycle")}
-            onOpenSettings={() => openMainView("settings")}
-            onBackToLibrary={returnFromVideo}
-            onGoLibraryHome={clearCourseSelection}
-          />
-          {!sidebarIsCollapsed && (
-            <AppSidebar
-              view={sidebarView}
-              onToggleCollapsed={() => toggleSidebarCollapsed()}
-              selectedCourseId={selectedCourseId}
-              selectedCourseWatchedRatio={
-                selectedCourseId && videos.length > 0
-                  ? watchedCount / videos.length
-                  : null
-              }
-              onSelectCourse={selectCourse}
-              onClearCourseSelection={clearCourseSelection}
-              videos={videos}
-              selectedVideoId={selectedVideoId}
-              onOpenVideo={openVideo}
-              queueOpen={queueOpen}
-            />
-          )}
-        </>
+      <div aria-hidden="true" className="ca-app-backdrop">
+        {backdropCoverUrl && (
+          <img src={backdropCoverUrl} alt="" className="ca-app-backdrop-img" />
+        )}
+        <div className="ca-app-backdrop-scrim" />
+      </div>
+      {isPhoneDevice ? null : sidebarIsCollapsed ? (
+        <AppRail
+          view={sidebarView}
+          active={sidebarActive}
+          sidebarExpanded={false}
+          onExpandSidebar={() => toggleSidebarCollapsed()}
+          queueOpen={queueOpen}
+          queueCount={queuedVideos.length}
+          onToggleQueue={openQueue}
+          onOpenDashboard={() => openMainView("dashboard")}
+          assistantActive={assistantOpen}
+          onToggleAssistant={toggleAssistant}
+          theme={theme}
+          themeToggleLabel={themeToggleLabel}
+          onToggleTheme={toggleTheme}
+          onOpenRecycleBin={() => openMainView("recycle")}
+          onOpenSettings={() => openMainView("settings")}
+          onBackToLibrary={returnFromVideo}
+          onGoLibraryHome={clearCourseSelection}
+        />
+      ) : (
+        <AppSidebar
+          view={sidebarView}
+          onToggleCollapsed={() => toggleSidebarCollapsed()}
+          selectedCourseId={selectedCourseId}
+          selectedCourseWatchedRatio={
+            selectedCourseId && videos.length > 0
+              ? watchedCount / videos.length
+              : null
+          }
+          onSelectCourse={selectCourse}
+          onPreprocessCourse={(id) => void queue.startCourseProcessing(id)}
+          onClearCourseSelection={clearCourseSelection}
+          videos={videos}
+          selectedVideoId={selectedVideoId}
+          onOpenVideo={openVideo}
+          queueOpen={sidebarActive !== "library"}
+          nav={{
+            active: sidebarActive,
+            queueCount: queuedVideos.length,
+            assistantActive: assistantOpen,
+            theme,
+            themeToggleLabel,
+            onSelectDestination: (destination) => {
+              if (destination === "library") clearCourseSelection();
+              else if (destination === "dashboard") openMainView("dashboard");
+              else openQueue();
+            },
+            onOpenSettings: () => openMainView("settings"),
+            onOpenRecycleBin: () => openMainView("recycle"),
+            onToggleAssistant: toggleAssistant,
+            onToggleTheme: toggleTheme,
+          }}
+        />
       )}
       <main className="ca-main">
+        {queue.requestError != null && <ErrorNote className="mx-4 mt-3" error={queue.requestError} />}
+        {queue.lastEnqueued && queue.lastEnqueued.courseId !== selectedCourseId && <div role="status" className="mx-4 mt-3 flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] px-4 py-2 text-sm">
+          <span>{queue.lastEnqueued.count > 0 ? t("home.preprocessEnqueued", { count: queue.lastEnqueued.count }) : t("home.preprocessNothingPending")}</span>
+          <button type="button" className="ca-touch-44 text-[var(--accent-text)]" onClick={openQueue}>{t("home.batchPreprocessViewQueue")}</button>
+        </div>}
         {/* key=视图类型(而非视频 id):切换顶层视图时重挂以重播入场动画;在工作台内
             切换视频时 key 不变,播放器与面板状态保留、不被打断。 */}
         <div key={mainViewKey} className="ca-view">
@@ -937,8 +1233,14 @@ export function Home() {
                 if (selectedVideoId === videoId) go({ videoId: null });
               }}
               onSelectCourse={selectCourse}
+              onPreprocessCourse={(id) => void queue.startCourseProcessing(id)}
               onResume={resumeStudy}
+              onOpenQueue={openQueue}
+              onOpenDashboard={() => openMainView("dashboard")}
               onTransientCloseChange={registerTransientClose}
+              importRequest={importRequest}
+              onImportToCourse={importToCourse}
+              onImportRequestHandled={() => setImportRequest(null)}
             />
           )}
         </div>
@@ -952,12 +1254,14 @@ export function Home() {
       )}
       <AssistantPanel
         context={assistantContext}
+        videoTitle={selectedVideo ? displayTitle(selectedVideo.title) : null}
+        courseName={selectedCourse?.name ?? null}
         onNavigate={assistantNavigate}
         onActionApplied={assistantActionApplied}
         compact={isPhoneDevice}
         bottomNavigationVisible={showBottomTab}
         launcherVisible={
-          !showSettings && !showRecycleBin && !showDevConsole && !showDashboard
+          isPhoneDevice && !showSettings && !showRecycleBin && !showDevConsole && !showDashboard
         }
       />
     </div>

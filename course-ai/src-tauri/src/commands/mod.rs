@@ -8,6 +8,7 @@ pub mod courses;
 pub mod danmaku;
 pub mod export;
 pub mod notify;
+pub mod playback_marks;
 pub mod rag;
 pub mod settings;
 pub mod silence;

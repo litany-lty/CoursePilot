@@ -11,7 +11,9 @@ use crate::db::Db;
 use crate::error::AppResult;
 use crate::llm::{ChatMessage, ChatRequest, Provider, StreamPiece};
 // 中文问句切词元与课程问答那边共用同一套：两处对「什么算命中」的理解必须一致。
-use crate::pipeline::search_terms::{query_terms, TermWeights};
+use crate::pipeline::search_terms::{
+    fts_index_tokens, fts_match_expression, query_terms, TermWeights,
+};
 use serde::Serialize;
 use std::sync::atomic::AtomicBool;
 
@@ -1321,12 +1323,194 @@ pub fn keyword_search_segments(
     to_citations(hits, limit)
 }
 
+/// 确保单个视频的 `search_fts` 稀疏索引与当前 `transcripts` / `slides` 同步，
+/// 返回该视频被索引的文档总数（字幕段数 + 含非空 OCR 的课件页数）。
+pub async fn ensure_video_search_index(db: &Db, video_id: &str) -> AppResult<usize> {
+    let (t_count, t_bytes, t_max_id): (i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(LENGTH(text)), 0), COALESCE(MAX(id), 0)
+         FROM transcripts WHERE video_id = ?",
+    )
+    .bind(video_id)
+    .fetch_one(&db.pool)
+    .await?;
+
+    let (s_count, s_bytes, s_max_page): (i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(LENGTH(ocr_text)), 0), COALESCE(MAX(page_no), 0)
+         FROM slides WHERE video_id = ? AND ocr_text IS NOT NULL AND TRIM(ocr_text) <> ''",
+    )
+    .bind(video_id)
+    .fetch_one(&db.pool)
+    .await?;
+
+    let source_version = format!("{t_count}:{t_bytes}:{t_max_id}|{s_count}:{s_bytes}:{s_max_page}");
+    let total_docs = (t_count.max(0) + s_count.max(0)) as usize;
+
+    let existing: Option<(String, i64, i64)> = sqlx::query_as(
+        "SELECT source_version, segment_count, slide_count FROM search_index_meta WHERE video_id = ?",
+    )
+    .bind(video_id)
+    .fetch_optional(&db.pool)
+    .await?;
+
+    if let Some((cur_ver, seg_c, slide_c)) = existing {
+        if cur_ver == source_version && seg_c == t_count && slide_c == s_count {
+            return Ok(total_docs);
+        }
+    }
+
+    let course_id: String = sqlx::query_scalar("SELECT course_id FROM videos WHERE id = ?")
+        .bind(video_id)
+        .fetch_optional(&db.pool)
+        .await?
+        .unwrap_or_default();
+
+    let segments = list_segments(db, video_id).await?;
+    let pages = list_slide_pages(db, video_id).await?;
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("DELETE FROM search_fts WHERE video_id = ?")
+        .bind(video_id)
+        .execute(&mut *tx)
+        .await?;
+
+    for seg in &segments {
+        let tokens = fts_index_tokens(&seg.text);
+        let doc_key = format!("{video_id}:t:{}", seg.id);
+        sqlx::query(
+            "INSERT INTO search_fts (
+                doc_key, video_id, course_id, source_kind, source_id, start_ms, end_ms,
+                slide_page, slide_image, raw_text, tokens
+            ) VALUES (?, ?, ?, 'transcript', ?, ?, ?, NULL, NULL, ?, ?)",
+        )
+        .bind(doc_key)
+        .bind(video_id)
+        .bind(&course_id)
+        .bind(seg.id.to_string())
+        .bind(seg.start_ms)
+        .bind(seg.end_ms)
+        .bind(&seg.text)
+        .bind(tokens)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    for page in &pages {
+        let tokens = fts_index_tokens(&page.ocr_text);
+        let doc_key = format!("{video_id}:s:{}", page.page_no);
+        sqlx::query(
+            "INSERT INTO search_fts (
+                doc_key, video_id, course_id, source_kind, source_id, start_ms, end_ms,
+                slide_page, slide_image, raw_text, tokens
+            ) VALUES (?, ?, ?, 'slide', ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(doc_key)
+        .bind(video_id)
+        .bind(&course_id)
+        .bind(page.page_no.to_string())
+        .bind(page.start_ms)
+        .bind(page.end_ms.unwrap_or(page.start_ms))
+        .bind(page.page_no)
+        .bind(&page.image_path)
+        .bind(&page.ocr_text)
+        .bind(tokens)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    sqlx::query(
+        "INSERT INTO search_index_meta (
+            video_id, course_id, source_version, segment_count, slide_count, indexed_at
+         )
+         VALUES (?, ?, ?, ?, ?, unixepoch())
+         ON CONFLICT(video_id) DO UPDATE SET
+           course_id = excluded.course_id,
+           source_version = excluded.source_version,
+           segment_count = excluded.segment_count,
+           slide_count = excluded.slide_count,
+           indexed_at = unixepoch()",
+    )
+    .bind(video_id)
+    .bind(&course_id)
+    .bind(&source_version)
+    .bind(segments.len() as i64)
+    .bind(pages.len() as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(segments.len() + pages.len())
+}
+
+type FtsCandidateRow = (
+    String,
+    String,
+    i64,
+    i64,
+    Option<i64>,
+    Option<String>,
+    String,
+);
+
 pub async fn keyword_search(
     db: &Db,
     video_id: &str,
     query: &str,
     limit: usize,
 ) -> AppResult<Vec<Citation>> {
+    let terms = query_terms(query);
+    if terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(match_expr) = fts_match_expression(&terms) {
+        if let Ok(total_docs) = ensure_video_search_index(db, video_id).await {
+            let rows: Vec<FtsCandidateRow> = sqlx::query_as(
+                "SELECT video_id, source_kind, start_ms, end_ms, slide_page, slide_image, raw_text
+                 FROM search_fts
+                 WHERE tokens MATCH ? AND video_id = ?",
+            )
+            .bind(&match_expr)
+            .bind(video_id)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap_or_default();
+
+            let mut builder = TermWeights::builder(terms);
+            for row in &rows {
+                builder.add_document([row.6.as_str()]);
+            }
+            builder.add_empty_documents(total_docs.saturating_sub(rows.len()));
+            let weights = builder.finish();
+
+            let mut hits: Vec<Hit> = Vec::with_capacity(rows.len());
+            for (_, source_kind, start_ms, end_ms, slide_page, slide_image, raw_text) in rows {
+                let score = weights.score(&raw_text);
+                if score <= 0.0 {
+                    continue;
+                }
+                if source_kind == "slide" {
+                    let page = SlidePage {
+                        page_no: slide_page.unwrap_or(1),
+                        start_ms,
+                        end_ms: Some(end_ms),
+                        image_path: slide_image.unwrap_or_default(),
+                        ocr_text: raw_text,
+                    };
+                    hits.push(slide_hit(score, page, &weights, None));
+                } else {
+                    hits.push(Hit {
+                        score,
+                        start_ms,
+                        end_ms,
+                        text: raw_text,
+                        slide: None,
+                        video: None,
+                    });
+                }
+            }
+            rank_hits(&mut hits);
+            return Ok(to_citations(hits, limit));
+        }
+    }
+
     let segments = list_segments(db, video_id).await?;
     let pages = list_slide_pages(db, video_id).await?;
     let weights = weigh_terms(query, &segments, &pages);
@@ -1351,14 +1535,93 @@ pub async fn keyword_search(
 /// 跨视频（课程级/全部）关键词搜索：合并各视频的字幕段与课件页命中，
 /// 按相关度、课件优先、再按时间全局排序，每条引用带来源视频。
 ///
-/// 先把整个范围的材料读齐再打分：词元稀有度要按「这次搜的全部范围」统计，
-/// 边读边算的话每个视频各算各的，跨视频的分数就不可比了。
+/// 优先走 `search_fts` 稀疏索引召回命中候选并用 `search_index_meta` 文档数补齐全局 IDF，
+/// 避免每次检索对全部视频执行 2N 次全表扫描。
 pub async fn keyword_search_scope(
     db: &Db,
     videos: &[(String, String)],
     query: &str,
     limit: usize,
 ) -> AppResult<Vec<Citation>> {
+    let terms = query_terms(query);
+    if terms.is_empty() || videos.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(match_expr) = fts_match_expression(&terms) {
+        let mut total_docs = 0usize;
+        let mut index_ok = true;
+        let mut video_titles: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::with_capacity(videos.len());
+        for (vid, title) in videos {
+            video_titles.insert(vid.as_str(), title.as_str());
+            match ensure_video_search_index(db, vid).await {
+                Ok(n) => total_docs += n,
+                Err(_) => {
+                    index_ok = false;
+                    break;
+                }
+            }
+        }
+        if index_ok {
+            let all_rows: Vec<FtsCandidateRow> = sqlx::query_as(
+                "SELECT video_id, source_kind, start_ms, end_ms, slide_page, slide_image, raw_text
+                 FROM search_fts
+                 WHERE tokens MATCH ?",
+            )
+            .bind(&match_expr)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap_or_default();
+
+            let rows: Vec<FtsCandidateRow> = all_rows
+                .into_iter()
+                .filter(|r| video_titles.contains_key(r.0.as_str()))
+                .collect();
+
+            let mut builder = TermWeights::builder(terms);
+            for row in &rows {
+                builder.add_document([row.6.as_str()]);
+            }
+            builder.add_empty_documents(total_docs.saturating_sub(rows.len()));
+            let weights = builder.finish();
+
+            let mut hits: Vec<Hit> = Vec::with_capacity(rows.len());
+            for (vid, source_kind, start_ms, end_ms, slide_page, slide_image, raw_text) in rows {
+                let score = weights.score(&raw_text);
+                if score <= 0.0 {
+                    continue;
+                }
+                let title = video_titles
+                    .get(vid.as_str())
+                    .copied()
+                    .unwrap_or_default()
+                    .to_string();
+                let source = Some((vid, title));
+                if source_kind == "slide" {
+                    let page = SlidePage {
+                        page_no: slide_page.unwrap_or(1),
+                        start_ms,
+                        end_ms: Some(end_ms),
+                        image_path: slide_image.unwrap_or_default(),
+                        ocr_text: raw_text,
+                    };
+                    hits.push(slide_hit(score, page, &weights, source));
+                } else {
+                    hits.push(Hit {
+                        score,
+                        start_ms,
+                        end_ms,
+                        text: raw_text,
+                        slide: None,
+                        video: source,
+                    });
+                }
+            }
+            rank_hits(&mut hits);
+            return Ok(to_citations(hits, limit));
+        }
+    }
+
     let mut loaded: Vec<(String, String, Vec<TranscriptSegment>, Vec<SlidePage>)> =
         Vec::with_capacity(videos.len());
     let mut builder = TermWeights::builder(query_terms(query));
@@ -2412,6 +2675,30 @@ mod tests {
         assert_eq!(cites.len(), 1);
         assert_eq!(cites[0].slide_page, Some(2));
         assert_eq!(cites[0].video_id.as_deref(), Some("v1"));
+    }
+
+    #[tokio::test]
+    async fn fts_sparse_index_recalls_single_char_cjk_terms_english_and_zero_hits() {
+        let (db, vid, _d) = seed().await;
+        sqlx::query(
+            "INSERT INTO transcripts(video_id,segment_idx,start_ms,end_ms,text)
+             VALUES (?, 2, 2000, 3000, '热力学第二定律与熵增原理 Bayesian inference')",
+        )
+        .bind(&vid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        let single_cjk = keyword_search(&db, &vid, "熵", 10).await.unwrap();
+        assert_eq!(single_cjk.len(), 1);
+        assert!(single_cjk[0].text.contains("熵增原理"));
+
+        let english_prefix = keyword_search(&db, &vid, "Bayes", 10).await.unwrap();
+        assert_eq!(english_prefix.len(), 1);
+        assert!(english_prefix[0].text.contains("Bayesian"));
+
+        let zero_hit = keyword_search(&db, &vid, "傅里叶变换", 10).await.unwrap();
+        assert!(zero_hit.is_empty());
     }
 }
 

@@ -92,7 +92,7 @@ export function Modal({
       <Dialog.Portal container={portalContainer ?? undefined}>
         <Dialog.Overlay
           data-testid={overlayTestId}
-          className="ca-dialog-overlay fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          className="ca-dialog-overlay fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
         >
           <Dialog.Content
             role={role}
@@ -118,7 +118,7 @@ export function Modal({
             onInteractOutside={block}
             onPointerDownOutside={block}
             className={cn(
-              "max-h-[calc(100dvh-2rem)] w-full overflow-y-auto rounded-2xl border bg-[var(--surface-panel)] p-4 text-[var(--text-normal)] shadow-[var(--shadow-pop)] sm:p-5",
+              "max-h-[calc(100dvh-2rem)] w-full overflow-y-auto rounded-2xl border bg-[var(--surface-dialog,var(--surface-panel))] p-4 text-[var(--text-normal)] shadow-[var(--shadow-pop)] sm:p-5",
               SIZE[size],
               tone === "warning" ? "border-[var(--status-warn)]" : "border-[var(--border-subtle)]",
               className,

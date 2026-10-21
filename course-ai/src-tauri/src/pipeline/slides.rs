@@ -204,18 +204,64 @@ fn short_stderr(stderr: &[u8]) -> String {
     lines.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
-/// 让 ffmpeg 把视频降采样成一串小灰度帧（rgb24 原始流走管道），逐帧读出亮度，避免落地大文件。
-/// `hwaccel` 打开时交给系统硬件解码器（Mac 上是 VideoToolbox）：采样要把整段视频完整解一遍，
-/// 是整个提取流程的时间大头，也是唯一能成倍改善的地方。取消标志置位时杀掉子进程立即返回。
+/// 超长媒体（超过 3600 采样帧，约 1 小时）在流式采样期间将 16×9 块均值落入临时特征文件（§7.1），
+/// 避免管道读取阶段无上限增长常驻 Vec，并在采样结束后按帧序还原，无需二次解码视频。
+const SPILL_BLOCK_MEANS_THRESHOLD_FRAMES: usize = 3_600;
+
+pub fn append_block_means_record(
+    writer: &mut impl std::io::Write,
+    means: &[f64],
+) -> std::io::Result<()> {
+    if means.len() != BLOCK_COUNT {
+        return Ok(());
+    }
+    for &val in means {
+        writer.write_all(&val.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+pub fn load_block_means_from_file(path: &Path) -> AppResult<Vec<Vec<f64>>> {
+    let bytes = std::fs::read(path)?;
+    let frame_bytes = BLOCK_COUNT * 8;
+    if frame_bytes == 0 || bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let count = bytes.len() / frame_bytes;
+    let mut out = Vec::with_capacity(count);
+    for chunk in bytes.chunks_exact(frame_bytes) {
+        let mut frame = Vec::with_capacity(BLOCK_COUNT);
+        for val_bytes in chunk.chunks_exact(8) {
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(val_bytes);
+            frame.push(f64::from_le_bytes(arr));
+        }
+        out.push(frame);
+    }
+    Ok(out)
+}
+
+/// 让 ffmpeg 把视频降采样成一串小灰度帧（rgb24 原始流走管道），当场折算为 16×9 块均值后丢弃原始像素帧，
+/// 避免 3 小时视频常驻上万份 128×72 原始灰度帧，并消除后续重复计算 `block_means`。
+/// 超长视频（超过 `SPILL_BLOCK_MEANS_THRESHOLD_FRAMES`）自动把块均值流落入 `temp_dir` 临时特征文件并在退出时清理。
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-async fn sample_luma_frames(
+async fn sample_block_means(
     video: &Path,
     hwaccel: bool,
     crop: Option<&str>,
     total_hint: usize,
     cancel: &AtomicBool,
     on_progress: &mut (dyn FnMut(ExtractProgress) + Send),
-) -> AppResult<Vec<Vec<u8>>> {
+) -> AppResult<Vec<Vec<f64>>> {
+    struct TempFileGuard(Option<PathBuf>);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
     let ffmpeg = resolve(&FFMPEG, None)?;
     let mut command = Command::new(&ffmpeg);
     command.args(["-hide_banner", "-nostdin"]);
@@ -245,7 +291,12 @@ async fn sample_luma_frames(
         .ok_or_else(|| AppError::Pipeline("ffmpeg stdout unavailable".into()))?;
     let frame_size = SAMPLE_W * SAMPLE_H * 3;
     let mut buf = vec![0_u8; frame_size];
-    let mut frames = Vec::new();
+    let mut blocks: Vec<Vec<f64>> =
+        Vec::with_capacity(total_hint.min(SPILL_BLOCK_MEANS_THRESHOLD_FRAMES));
+    let mut spill_guard = TempFileGuard(None);
+    let mut spill_writer: Option<std::io::BufWriter<std::fs::File>> = None;
+    let mut sampled_count = 0usize;
+
     loop {
         if cancel.load(Ordering::SeqCst) {
             let _ = child.kill().await;
@@ -253,9 +304,39 @@ async fn sample_luma_frames(
         }
         match stdout.read_exact(&mut buf).await {
             Ok(_) => {
-                frames.push(luminance_frame(&buf));
-                if frames.len() % SAMPLE_PROGRESS_EVERY == 0 {
-                    on_progress(ExtractProgress::sample(frames.len(), total_hint));
+                let luma = luminance_frame(&buf);
+                let means = block_means(&luma);
+                sampled_count += 1;
+                if sampled_count > SPILL_BLOCK_MEANS_THRESHOLD_FRAMES && spill_writer.is_none() {
+                    let temp_path = std::env::temp_dir().join(format!(
+                        "kuaixue_slide_blocks_{}_{}.bin",
+                        std::process::id(),
+                        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+                    ));
+                    if let Ok(file) = std::fs::File::create(&temp_path) {
+                        let mut writer = std::io::BufWriter::new(file);
+                        let mut ok = true;
+                        for existing in &blocks {
+                            if append_block_means_record(&mut writer, existing).is_err() {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            blocks.clear();
+                            blocks.shrink_to_fit();
+                            spill_guard.0 = Some(temp_path);
+                            spill_writer = Some(writer);
+                        }
+                    }
+                }
+                if let Some(writer) = spill_writer.as_mut() {
+                    let _ = append_block_means_record(writer, &means);
+                } else {
+                    blocks.push(means);
+                }
+                if sampled_count % SAMPLE_PROGRESS_EVERY == 0 {
+                    on_progress(ExtractProgress::sample(sampled_count, total_hint));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
@@ -263,31 +344,37 @@ async fn sample_luma_frames(
         }
     }
     let status = child.wait().await;
-    // 硬件解码失败时 ffmpeg 可能中途退出、只吐出一部分帧，静默用会漏掉后半段的换页。
-    // 调用方据此回落软解，所以这里把「非正常退出」当错误报出去。
     if !matches!(&status, Ok(status) if status.success()) {
         return Err(AppError::Pipeline(format!(
             "ffmpeg sample exited abnormally: {status:?}"
         )));
     }
-    on_progress(ExtractProgress::sample(frames.len(), frames.len()));
-    Ok(frames)
+    if let Some(mut writer) = spill_writer.take() {
+        use std::io::Write;
+        let _ = writer.flush();
+        drop(writer);
+        if let Some(path) = spill_guard.0.as_ref() {
+            blocks = load_block_means_from_file(path)?;
+        }
+    }
+    on_progress(ExtractProgress::sample(blocks.len(), blocks.len()));
+    Ok(blocks)
 }
 
 /// 先试硬件解码，失败（或一帧都没吐）再软解重来一次。
 /// `-hwaccel auto` 在没有可用硬件时本就会退回软解，这里兜的是"选中了硬件但解不动"的情况。
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-async fn sample_luma_frames_with_fallback(
+async fn sample_block_means_with_fallback(
     video: &Path,
     crop: Option<&str>,
     total_hint: usize,
     cancel: &AtomicBool,
     on_progress: &mut (dyn FnMut(ExtractProgress) + Send),
-) -> AppResult<Vec<Vec<u8>>> {
-    match sample_luma_frames(video, true, crop, total_hint, cancel, on_progress).await {
-        Ok(frames) if !frames.is_empty() => Ok(frames),
+) -> AppResult<Vec<Vec<f64>>> {
+    match sample_block_means(video, true, crop, total_hint, cancel, on_progress).await {
+        Ok(blocks) if !blocks.is_empty() => Ok(blocks),
         Ok(_) | Err(_) if !cancel.load(Ordering::SeqCst) => {
-            sample_luma_frames(video, false, crop, total_hint, cancel, on_progress).await
+            sample_block_means(video, false, crop, total_hint, cancel, on_progress).await
         }
         other => other,
     }
@@ -318,14 +405,11 @@ fn settle_index(blocks: &[Vec<f64>], start: usize, end: usize, delta: f64) -> us
     limit
 }
 
-/// 找出每一页课件：与前一帧、且与上一张已保存页都有足够比例的块发生变化，才算新的一页
-/// （后者去掉渐变/动画回弹造成的重复页）。近纯色帧不参与成页；停留过短的页按转场丢掉；
-/// 每页再往后挑一帧稳定画面用于截图。`block_delta` 是单个块「算变了」的亮度差门槛。
-pub fn detect_slide_pages(frames: &[Vec<u8>], block_delta: f64) -> Vec<SlidePage> {
-    if frames.is_empty() {
+/// 直接在预计算的 16×9 块均值序列上识别课件换页，避免对同一批采样帧重复求块均值。
+pub fn detect_slide_pages_from_blocks(blocks: &[Vec<f64>], block_delta: f64) -> Vec<SlidePage> {
+    if blocks.is_empty() {
         return Vec::new();
     }
-    let blocks: Vec<Vec<f64>> = frames.iter().map(|frame| block_means(frame)).collect();
 
     let mut starts: Vec<usize> = Vec::new();
     for i in 0..blocks.len() {
@@ -368,17 +452,25 @@ pub fn detect_slide_pages(frames: &[Vec<u8>], block_delta: f64) -> Vec<SlidePage
             let end = kept.get(i + 1).copied().unwrap_or(blocks.len());
             SlidePage {
                 start_index: start,
-                capture_index: settle_index(&blocks, start, end, block_delta),
+                capture_index: settle_index(blocks, start, end, block_delta),
             }
         })
         .collect()
 }
 
-/// 自动块阈值：先估画面噪声地板（每对相邻帧取各块均值差的中位数，再取全局中位数），
-/// 抬高几倍作为「算变了」的门槛。此前的自适应阈值取整屏 RMS 差的中位数，那跟随的是
-/// 「典型运动量」而不是噪声——动态内容多的视频会把门槛抬到漏页。
-pub fn dynamic_block_delta(frames: &[Vec<u8>]) -> f64 {
+/// 找出每一页课件：与前一帧、且与上一张已保存页都有足够比例的块发生变化，才算新的一页
+/// （后者去掉渐变/动画回弹造成的重复页）。近纯色帧不参与成页；停留过短的页按转场丢掉；
+/// 每页再往后挑一帧稳定画面用于截图。`block_delta` 是单个块「算变了」的亮度差门槛。
+pub fn detect_slide_pages(frames: &[Vec<u8>], block_delta: f64) -> Vec<SlidePage> {
+    if frames.is_empty() {
+        return Vec::new();
+    }
     let blocks: Vec<Vec<f64>> = frames.iter().map(|frame| block_means(frame)).collect();
+    detect_slide_pages_from_blocks(&blocks, block_delta)
+}
+
+/// 直接基于 16×9 块均值序列估算自动块阈值，避免与 `detect_slide_pages` 重复计算 `block_means`。
+pub fn dynamic_block_delta_from_blocks(blocks: &[Vec<f64>]) -> f64 {
     let per_pair: Vec<f64> = blocks
         .windows(2)
         .filter(|pair| pair[0].len() == pair[1].len() && !pair[0].is_empty())
@@ -393,6 +485,14 @@ pub fn dynamic_block_delta(frames: &[Vec<u8>]) -> f64 {
         })
         .collect();
     (median(per_pair) * 3.0 + BLOCK_DELTA_MIN).clamp(BLOCK_DELTA_MIN, BLOCK_DELTA_MAX)
+}
+
+/// 自动块阈值：先估画面噪声地板（每对相邻帧取各块均值差的中位数，再取全局中位数），
+/// 抬高几倍作为「算变了」的门槛。此前的自适应阈值取整屏 RMS 差的中位数，那跟随的是
+/// 「典型运动量」而不是噪声——动态内容多的视频会把门槛抬到漏页。
+pub fn dynamic_block_delta(frames: &[Vec<u8>]) -> f64 {
+    let blocks: Vec<Vec<f64>> = frames.iter().map(|frame| block_means(frame)).collect();
+    dynamic_block_delta_from_blocks(&blocks)
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -595,10 +695,10 @@ pub async fn extract_slides(
         .map(|ms| (ms / SAMPLE_INTERVAL_MS) as usize)
         .unwrap_or(0);
     let crop = crop_filter(options.crop);
-    let frames =
-        sample_luma_frames_with_fallback(video, crop.as_deref(), total_hint, cancel, on_progress)
+    let blocks =
+        sample_block_means_with_fallback(video, crop.as_deref(), total_hint, cancel, on_progress)
             .await?;
-    if frames.is_empty() {
+    if blocks.is_empty() {
         let fallback = slides_dir.join("0001.jpg");
         capture_jpeg_at(video, &fallback, 0, crop.as_deref()).await?;
         return Ok(vec![SlideFrame {
@@ -610,8 +710,8 @@ pub async fn extract_slides(
 
     let block_delta = options
         .block_delta
-        .unwrap_or_else(|| dynamic_block_delta(&frames));
-    let pages = detect_slide_pages(&frames, block_delta);
+        .unwrap_or_else(|| dynamic_block_delta_from_blocks(&blocks));
+    let pages = detect_slide_pages_from_blocks(&blocks, block_delta);
 
     // 页号/文件名/截图时间点先算好，截图本身只是各自独立的 I/O，因此可以并发而不动页序。
     // 截的是稳定后那一帧，而 start_ms 仍是这一页出现的时刻（点缩略图要跳到讲它的开头）。
@@ -712,17 +812,51 @@ pub async fn store_slides(db: &Db, video_id: &str, frames: &[SlideFrame]) -> App
     Ok(frames.len())
 }
 
-/// 取视频首帧作为封面，缓存到 data_dir/cover.jpg；已存在则直接返回。
+/// 封面缩略图默认最大边长（512px）：避免把 4K/1080p 原尺寸 JPEG 送进列表卡片解码，
+/// 同时课件原图（extract_slides）与用户截图（capture_frame）仍保持原分辨率供 OCR 使用。
+pub const DEFAULT_COVER_MAX_EDGE: u32 = 512;
+
+/// 取视频首帧作为封面，缓存到 data_dir/cover.jpg；已存在则直接返回（先读不盲目建目录）。
 pub async fn ensure_cover(video: &Path, data_dir: &Path) -> AppResult<PathBuf> {
-    std::fs::create_dir_all(data_dir)?;
-    let cover = data_dir.join("cover.jpg");
-    if !cover.is_file() {
-        // 取第 1 秒，避开纯黑片头；极短视频则回退到首帧。
-        if capture_jpeg_at(video, &cover, 1000, None).await.is_err() {
-            capture_jpeg_at(video, &cover, 0, None).await?;
-        }
+    ensure_cover_sized(video, data_dir, DEFAULT_COVER_MAX_EDGE).await
+}
+
+pub async fn ensure_cover_sized(
+    video: &Path,
+    data_dir: &Path,
+    max_edge: u32,
+) -> AppResult<PathBuf> {
+    let file_name = if max_edge == DEFAULT_COVER_MAX_EDGE || max_edge == 0 {
+        "cover.jpg".to_string()
+    } else {
+        format!("cover_{}.jpg", max_edge)
+    };
+    let cover = data_dir.join(file_name);
+    ensure_cover_at(video, &cover, max_edge).await
+}
+
+/// 将封面截帧写入指定的目标文件 `cover_path`（通常在应用内部 `<app_data_dir>/covers/<video_id>.jpg`）。
+pub async fn ensure_cover_at(
+    video: &Path,
+    cover_path: &Path,
+    max_edge: u32,
+) -> AppResult<PathBuf> {
+    if cover_path.is_file() {
+        return Ok(cover_path.to_path_buf());
     }
-    Ok(cover)
+    if let Some(parent) = cover_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let scale_filter = (max_edge > 0).then(|| format!("scale='min({max_edge},iw)':-2"));
+    let filter_ref = scale_filter.as_deref();
+    // 取第 1 秒，避开纯黑片头；极短视频则回退到首帧。
+    if capture_jpeg_at(video, cover_path, 1000, filter_ref)
+        .await
+        .is_err()
+    {
+        capture_jpeg_at(video, cover_path, 0, filter_ref).await?;
+    }
+    Ok(cover_path.to_path_buf())
 }
 
 /// 在 at_ms 处截一帧到 screenshots/，返回落地路径。
@@ -1285,5 +1419,23 @@ mod tests {
         assert!(gen.status.success());
         let shot = capture_frame(&video, dir.path(), 1000).await.unwrap();
         assert!(shot.is_file());
+    }
+
+    #[test]
+    fn block_means_spill_and_reload_round_trips_exactly() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("blocks.bin");
+        let frame0: Vec<f64> = (0..BLOCK_COUNT).map(|i| i as f64 * 1.25).collect();
+        let frame1: Vec<f64> = (0..BLOCK_COUNT).map(|i| (BLOCK_COUNT - i) as f64 * 0.5).collect();
+        {
+            let file = std::fs::File::create(&file_path).unwrap();
+            let mut writer = std::io::BufWriter::new(file);
+            append_block_means_record(&mut writer, &frame0).unwrap();
+            append_block_means_record(&mut writer, &frame1).unwrap();
+            use std::io::Write;
+            writer.flush().unwrap();
+        }
+        let loaded = load_block_means_from_file(&file_path).unwrap();
+        assert_eq!(loaded, vec![frame0, frame1]);
     }
 }

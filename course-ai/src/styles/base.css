@@ -28,6 +28,19 @@
   height: 6px;
 }
 
+/* 无滚动条容器（如工具二级导航栏、概念筛选胶囊栏）：覆盖未分层的全局 ::-webkit-scrollbar。 */
+.ca-no-scrollbar,
+[class*="scrollbar-width:none"] {
+  scrollbar-width: none;
+}
+
+.ca-no-scrollbar::-webkit-scrollbar,
+[class*="scrollbar-width:none"]::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
 /* 键盘聚焦才显示的统一焦点环（无障碍）。 */
 :focus-visible {
   --tw-ring-color: var(--focus-ring) !important;

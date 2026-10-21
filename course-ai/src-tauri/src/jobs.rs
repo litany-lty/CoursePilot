@@ -65,6 +65,22 @@ pub async fn ensure_jobs(db: &Db, video_id: &str) -> AppResult<Vec<Job>> {
     Ok(output)
 }
 
+/// 再次入队时清除上一次停止/失败的状态，保留已完成和正在运行的步骤。
+pub async fn prepare_retry(db: &Db, video_id: &str) -> AppResult<Vec<Job>> {
+    ensure_jobs(db, video_id).await?;
+    sqlx::query(
+        "UPDATE processing_jobs
+         SET status='pending', progress=0, message=NULL, started_at=NULL, finished_at=NULL
+         WHERE video_id=? AND status IN ('failed','canceled')",
+    )
+    .bind(video_id)
+    .execute(&db.pool)
+    .await?;
+    let mut jobs = list_for_video(db, video_id).await?;
+    jobs.sort_by_key(|job| STAGES.iter().position(|stage| *stage == job.stage).unwrap_or(STAGES.len()));
+    Ok(jobs)
+}
+
 /// 只确保「黑边探测」这一行任务存在（导入后后台探测用）。
 /// 与 [`ensure_jobs`] 不同：不建整条流水线的全部阶段，只建 crop 一个。
 pub async fn ensure_crop_job(db: &Db, video_id: &str) -> AppResult<()> {
@@ -84,17 +100,132 @@ pub async fn ensure_crop_job(db: &Db, video_id: &str) -> AppResult<()> {
     Ok(())
 }
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const MAX_ATTEMPT_ROWS: i64 = 100;
+const MAX_ATTEMPT_AGE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+const EVENT_COALESCE_INTERVAL: Duration = Duration::from_millis(150);
+const EVENT_COALESCE_MIN_DELTA: f64 = 0.02;
+
+struct ActiveAttemptTimer {
+    attempt_id: String,
+    started_instant: Instant,
+}
+
+fn active_timers() -> &'static Mutex<HashMap<String, ActiveAttemptTimer>> {
+    static TIMERS: OnceLock<Mutex<HashMap<String, ActiveAttemptTimer>>> = OnceLock::new();
+    TIMERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct LastEmittedJobEvent {
+    at: Instant,
+    status: String,
+    progress: f64,
+    message: Option<String>,
+}
+
+fn emitted_cache() -> &'static Mutex<HashMap<(String, String), LastEmittedJobEvent>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), LastEmittedJobEvent>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub async fn start(db: &Db, job_id: &str) -> AppResult<()> {
+    let now = Utc::now().timestamp_millis();
     sqlx::query(
         "UPDATE processing_jobs
          SET status='running', progress=0.0, message=NULL, started_at=?, finished_at=NULL
          WHERE id=?",
     )
-    .bind(Utc::now().timestamp_millis())
+    .bind(now)
     .bind(job_id)
     .execute(&db.pool)
     .await?;
+
+    if let Ok(Some((video_id, stage))) = sqlx::query_as::<_, (String, String)>(
+        "SELECT video_id, stage FROM processing_jobs WHERE id=?",
+    )
+    .bind(job_id)
+    .fetch_optional(&db.pool)
+    .await
+    {
+        let prev_attempts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM processing_attempts WHERE video_id=? AND stage=?",
+        )
+        .bind(&video_id)
+        .bind(&stage)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap_or(0);
+        let attempt_id = Uuid::new_v4().to_string();
+        let node_key = format!("{video_id}:{stage}");
+        let _ = sqlx::query(
+            "INSERT INTO processing_attempts(
+               id, run_id, video_id, node_key, stage, generation, attempt, status,
+               queued_at, wall_start
+             ) VALUES (?,?,?,?,?,1,?,'running',?,?)",
+        )
+        .bind(&attempt_id)
+        .bind(job_id)
+        .bind(&video_id)
+        .bind(&node_key)
+        .bind(&stage)
+        .bind(prev_attempts + 1)
+        .bind(now)
+        .bind(now)
+        .execute(&db.pool)
+        .await;
+        active_timers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                job_id.to_string(),
+                ActiveAttemptTimer {
+                    attempt_id,
+                    started_instant: Instant::now(),
+                },
+            );
+    }
     Ok(())
+}
+
+async fn finish_attempt_row(db: &Db, job_id: &str, status: &str, error_class: Option<&str>) {
+    let timer = active_timers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(job_id);
+    let Some(timer) = timer else {
+        return;
+    };
+    let active_ms = timer.started_instant.elapsed().as_millis() as i64;
+    let now = Utc::now().timestamp_millis();
+    let _ = sqlx::query(
+        "UPDATE processing_attempts
+         SET status=?, wall_end=?, active_duration_ms=?, error_class=?
+         WHERE id=?",
+    )
+    .bind(status)
+    .bind(now)
+    .bind(active_ms)
+    .bind(error_class)
+    .bind(&timer.attempt_id)
+    .execute(&db.pool)
+    .await;
+
+    // 有界保留：最近 100 条且不超过 30 天。
+    let cutoff = now - MAX_ATTEMPT_AGE_MS;
+    let _ = sqlx::query(
+        "DELETE FROM processing_attempts
+         WHERE queued_at < ?
+            OR id NOT IN (
+              SELECT id FROM processing_attempts ORDER BY queued_at DESC LIMIT ?
+            )",
+    )
+    .bind(cutoff)
+    .bind(MAX_ATTEMPT_ROWS)
+    .execute(&db.pool)
+    .await;
 }
 
 pub async fn update_progress(
@@ -118,6 +249,7 @@ pub async fn finish(db: &Db, job_id: &str) -> AppResult<()> {
         .bind(job_id)
         .execute(&db.pool)
         .await?;
+    finish_attempt_row(db, job_id, "succeeded", None).await;
     Ok(())
 }
 
@@ -128,6 +260,7 @@ pub async fn fail(db: &Db, job_id: &str, err: &str) -> AppResult<()> {
         .bind(job_id)
         .execute(&db.pool)
         .await?;
+    finish_attempt_row(db, job_id, "failed", Some("pipeline_error")).await;
     Ok(())
 }
 
@@ -141,6 +274,7 @@ pub async fn cancel(db: &Db, job_id: &str, msg: &str) -> AppResult<()> {
     .bind(job_id)
     .execute(&db.pool)
     .await?;
+    finish_attempt_row(db, job_id, "canceled", None).await;
     Ok(())
 }
 
@@ -163,8 +297,48 @@ pub struct JobEvent {
     pub message: Option<String>,
 }
 
+/// 判断高频进度事件是否应发送（终态/状态跳变立即发，运行中按 150ms 或 >=2% 变化合并）。
+pub fn should_emit_job_event(event: &JobEvent) -> bool {
+    let now = Instant::now();
+    let key = (event.video_id.clone(), event.stage.clone());
+    let mut guard = emitted_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if event.status != "running" || event.progress <= 0.02 || event.progress >= 0.99 {
+        guard.insert(
+            key,
+            LastEmittedJobEvent {
+                at: now,
+                status: event.status.clone(),
+                progress: event.progress,
+                message: event.message.clone(),
+            },
+        );
+        return true;
+    }
+    if let Some(prev) = guard.get(&key) {
+        let same_status = prev.status == event.status;
+        let same_msg = prev.message == event.message;
+        let recent = now.duration_since(prev.at) < EVENT_COALESCE_INTERVAL;
+        let small_delta = (event.progress - prev.progress).abs() < EVENT_COALESCE_MIN_DELTA;
+        if same_status && same_msg && recent && small_delta {
+            return false;
+        }
+    }
+    guard.insert(
+        key,
+        LastEmittedJobEvent {
+            at: now,
+            status: event.status.clone(),
+            progress: event.progress,
+            message: event.message.clone(),
+        },
+    );
+    true
+}
+
 pub fn emit_update(app: &AppHandle, event: JobEvent) {
-    app.emit("job:update", event).ok();
+    if should_emit_job_event(&event) {
+        app.emit("job:update", event).ok();
+    }
 }
 
 #[tauri::command]
@@ -221,6 +395,37 @@ mod tests {
         assert_eq!(restarted_audio.status, "running");
         assert_eq!(restarted_audio.finished_at, None);
         assert!(restarted_audio.progress < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn retry_resets_stopped_steps_but_preserves_completed_work() {
+        let dir = tempdir().unwrap();
+        let db = Db::connect_and_migrate(&dir.path().join("test.db")).await.unwrap();
+        let course = create_course(&db, "c".into(), dir.path().to_string_lossy().into()).await.unwrap();
+        let path = dir.path().join("v.mp4");
+        std::fs::write(&path, b"x").unwrap();
+        let video = add_local_video(&db, &course.id, path, None).await.unwrap();
+        let original = ensure_jobs(&db, &video.id).await.unwrap();
+        for job in &original {
+            if job.stage == "audio" { finish(&db, &job.id).await.unwrap(); }
+            else if job.stage == "crop" { start(&db, &job.id).await.unwrap(); }
+            else if job.stage == "chapters" { fail(&db, &job.id, "model failed").await.unwrap(); }
+            else { cancel(&db, &job.id, "已取消").await.unwrap(); }
+        }
+        let retried = prepare_retry(&db, &video.id).await.unwrap();
+        assert_eq!(retried.iter().map(|job| job.stage.as_str()).collect::<Vec<_>>(), STAGES);
+        for job in retried {
+            match job.stage.as_str() {
+                "audio" => { assert_eq!(job.status, "done"); assert_eq!(job.progress, 1.0); }
+                "crop" => assert_eq!(job.status, "running"),
+                _ => {
+                    assert_eq!(job.status, "pending");
+                    assert_eq!(job.progress, 0.0);
+                    assert!(job.message.is_none());
+                    assert!(job.finished_at.is_none());
+                }
+            }
+        }
     }
 
     #[tokio::test]

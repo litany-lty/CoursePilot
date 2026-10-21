@@ -27,7 +27,7 @@ export function ViewHeader({
 }) {
   const { t } = useTranslation();
   return (
-    <header className={cn("ca-view-header", className)}>
+    <header className={cn("ca-view-header", className)} data-tauri-drag-region>
       {onBack ? (
         <button
           type="button"

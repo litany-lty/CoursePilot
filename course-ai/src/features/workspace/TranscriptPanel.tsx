@@ -4,6 +4,7 @@ import { qk } from "@/lib/queryKeys";
 import { useTranslation } from "react-i18next";
 import { invalidateStaleArtifacts } from "@/lib/useStaleArtifacts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 import {
   Captions,
   Check,
@@ -29,8 +30,17 @@ import { usePlayer } from "@/stores/player";
 import { useInlineAsk } from "@/stores/inlineAsk";
 import type { TranscriptSegment } from "@/lib/types";
 import { findActiveSegmentIndex } from "@/lib/transcript";
+import {
+  deriveOverviewKeyMarks,
+  markForSegment,
+  mergePlaybackMarksWithOverview,
+  resolvePlaybackMarks,
+  type PlaybackMark,
+} from "@/lib/playbackMarks";
 import { TRANSLATION_LANGS, useCaptionPrefs, type TranslationLang } from "@/stores/captionPrefs";
 import type { TranslateProgress } from "@/lib/ipc";
+import { useJobs } from "@/stores/jobs";
+import { currentStage, stageMessage } from "@/lib/pipelineProgress";
 
 // 手动滚动后暂停「跟随播放自动居中」的时长；停手超过该窗口才恢复跟随。
 const FOLLOW_PAUSE_MS = 4000;
@@ -60,23 +70,12 @@ function highlightSegment(text: string, q: string): ReactNode {
   return <>{parts}</>;
 }
 
-// 文稿头部的「播放位置」：只让这个小组件订阅进度（每秒几次重渲染），不波及文稿主体。
-function TranscriptPosition() {
-  const currentMs = usePlayer((s) => s.currentMs);
-  const durationMs = usePlayer((s) => s.durationMs);
-  if (durationMs <= 0) return null;
-  const percent = Math.min(100, Math.max(0, Math.round((currentMs / durationMs) * 100)));
-  return (
-    <span className="tabular-nums">
-      {formatMs(currentMs)} / {formatMs(durationMs)} · {percent}%
-    </span>
-  );
-}
 
 // content-visibility 按「块」而非按行：每块行数。块少两个数量级，滚动时浏览器的可见性
 // 簿记开销小得多；快滑时整块（约一屏半）一次性渲染进来，而不是一行行往外挤，基本不见空白。
 const CHUNK_SIZE = 30;
 const EMPTY_SEGMENTS: TranscriptSegment[] = [];
+const EMPTY_MARKS: PlaybackMark[] = [];
 
 // 单行文稿：memo 化，只有活动态变化的行才重渲染（换句时仅两行更新，避免整表重排）。
 // 长文稿性能由块级 content-visibility 承担（见 globals.css .ca-transcript-chunk）——
@@ -88,6 +87,7 @@ const TranscriptRow = memo(function TranscriptRow({
   highlight,
   currentMatch,
   translation,
+  mark,
   onSeek,
   onEdit,
 }: {
@@ -100,44 +100,75 @@ const TranscriptRow = memo(function TranscriptRow({
   highlight: string;
   /** 当前命中的搜索匹配行（跳转目标）。 */
   currentMatch: boolean;
+  mark: PlaybackMark | null;
   onSeek: (ms: number) => void;
   onEdit: (id: number, text: string) => void;
 }) {
   const { t } = useTranslation();
+  const isParagraphBreak = index > 0 && index % 4 === 0;
   return (
-    <div className="px-3 py-0.5">
+    <div className={`px-3 ${isParagraphBreak ? "pt-3 pb-1" : "py-0.5"}`}>
       <div
         data-row={index}
-        className={`group relative rounded ${
+        className={`group relative rounded-md ${
           active
-            ? "bg-[var(--accent-weak-2)]"
-            : currentMatch
-              ? "bg-[var(--accent-weak)]"
-              : "hover:bg-[var(--surface-card-hover)]"
-        }`}
+            ? "border-l-[2.5px] border-[var(--accent-text)] bg-[var(--accent-weak)]"
+            : mark?.kind === "key"
+              ? "border-l-[2.5px] border-[var(--highlight-key-marker)] bg-[linear-gradient(180deg,transparent_52%,var(--highlight-key-bg)_52%)]"
+              : currentMatch
+                ? "bg-[var(--accent-weak)]"
+                : "hover:bg-[var(--surface-card-hover)]"
+        } ${mark?.kind === "filler" ? "opacity-55" : ""}`}
       >
-        {/* 文字占满整行宽度：纠错按钮改为绝对定位在右下角，不再在行内流式占位。 */}
-        <button
-          onClick={() => {
-            // 划选文字后抬手会触发这次 click——此时有非空选区，别误触跳转（留给「问 AI」）。
-            const sel = window.getSelection();
-            if (sel && !sel.isCollapsed) return;
+        {/* 单击整行（时间戳、标签或正文）即可直接跳转到对应视频播放位置；拖选文字时不触发跳转，保留「问 AI / 挖空成卡」。 */}
+        <div
+          onClick={(event) => {
+            const sel = typeof window !== "undefined" ? window.getSelection() : null;
+            if (
+              sel &&
+              !sel.isCollapsed &&
+              sel.toString().trim().length > 0 &&
+              (!sel.anchorNode || event.currentTarget.contains(sel.anchorNode))
+            ) {
+              return;
+            }
             onSeek(segment.start_ms);
           }}
-          className="block w-full px-2 py-1 text-left text-sm leading-relaxed"
+          className="block w-full cursor-pointer select-text px-2.5 py-1.5 pr-8 text-left text-[15.5px] leading-[1.78]"
         >
-          <span className="mr-2 text-xs text-[var(--text-muted)]">
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              onSeek(segment.start_ms);
+            }}
+            title={t("transcript.seekToTime", "跳转到此时间")}
+            className="mr-2 inline-flex cursor-pointer select-none items-center rounded px-1 py-0.5 tabular-nums text-xs text-[var(--text-muted)] transition-colors hover:bg-[var(--accent-weak)] hover:text-[var(--accent-text)]"
+          >
             {formatMs(segment.start_ms)}
-          </span>
-          {highlight ? highlightSegment(segment.text, highlight) : (
-            <MathText text={segment.text} />
+          </button>
+          {mark && (
+            <span
+              className={`mr-2 select-none text-xs font-medium ${
+                mark.kind === "key" ? "text-[var(--highlight-key-text)]" : "text-[var(--text-faint)]"
+              }`}
+            >
+              {mark.kind === "key"
+                ? `${t("transcript.keyTag")}${mark.label ? ` · ${mark.label}` : ""}`
+                : t("transcript.fillerTag")}
+            </span>
           )}
+          <span className="select-text">
+            {highlight ? highlightSegment(segment.text, highlight) : (
+              <MathText text={segment.text} />
+            )}
+          </span>
           {translation && (
-            <span data-transcript-translation="" className="mt-0.5 block text-[0.92em] text-[var(--text-muted)]">
+            <span data-transcript-translation="" className="mt-0.5 block select-text text-[0.92em] text-[var(--text-muted)]">
               {translation}
             </span>
           )}
-        </button>
+        </div>
         <button
           data-transcript-edit-id={segment.id}
           aria-label={t("transcript.editButton")}
@@ -160,6 +191,86 @@ export function TranscriptPanel({ videoId }: { videoId: string }) {
   const qc = useQueryClient();
   const transcriptQuery = useQuery(queries.transcripts(videoId));
   const segments = transcriptQuery.data ?? EMPTY_SEGMENTS;
+  const marksQuery = useQuery({
+    queryKey: qk.playbackMarks(videoId),
+    queryFn: () => ipc.playbackMarks.list(videoId),
+  });
+  const summaryQuery = useQuery({
+    queryKey: qk.artifact("summary", videoId),
+    queryFn: () => ipc.ai?.getSummary?.(videoId) ?? Promise.resolve(null),
+  });
+  const chaptersQuery = useQuery({
+    queryKey: qk.artifact("chapters", videoId),
+    queryFn: () => ipc.ai?.getChapters?.(videoId) ?? Promise.resolve([]),
+  });
+  const rawPlaybackMarks = useMemo(
+    () => resolvePlaybackMarks(marksQuery.data ?? EMPTY_MARKS, segments),
+    [marksQuery.data, segments],
+  );
+  const playbackMarkList = useMemo(() => {
+    const overviewKeyMarks = deriveOverviewKeyMarks({
+      summary: summaryQuery.data,
+      chapters: chaptersQuery.data,
+      segments,
+      fallbackMarks: rawPlaybackMarks,
+    });
+    return mergePlaybackMarksWithOverview(rawPlaybackMarks, overviewKeyMarks);
+  }, [summaryQuery.data, chaptersQuery.data, segments, rawPlaybackMarks]);
+  const [markStatus, setMarkStatus] = useState("");
+  const [reviewStatus, setReviewStatus] = useState("");
+  const [optimizeStatus, setOptimizeStatus] = useState("");
+  const [translateStatus, setTranslateStatus] = useState("");
+  const optimizeSentences = useMutation({
+    mutationFn: () => ipc.transcripts.optimizeSentences(videoId),
+    onSuccess: (result) => {
+      void qc.invalidateQueries({ queryKey: qk.transcripts(videoId) });
+      void qc.invalidateQueries({ queryKey: qk.playbackMarks(videoId) });
+      invalidateStaleArtifacts(qc, videoId);
+      setOptimizeStatus(
+        result.added_count > 0
+          ? t("transcript.optimizeSentencesDone", {
+              added: result.added_count,
+              after: result.after_count,
+            })
+          : t("transcript.optimizeSentencesUnchanged", {
+              after: result.after_count,
+            }),
+      );
+    },
+  });
+  const reviewQuery = useQuery({
+    queryKey: qk.transcriptReview(videoId),
+    queryFn: () => ipc.transcripts.review(videoId),
+  });
+  const reviewTranscript = useMutation({
+    mutationFn: () => ipc.transcripts.runReview(videoId),
+    onSuccess: (review) => {
+      qc.setQueryData(qk.transcriptReview(videoId), review);
+      void qc.invalidateQueries({ queryKey: qk.transcripts(videoId) });
+      invalidateStaleArtifacts(qc, videoId);
+      setReviewStatus(
+        t("transcript.reviewDone", {
+          topic: review.topic,
+          type: review.content_type,
+          terms: review.term_count,
+          count: review.replacement_count,
+        }),
+      );
+    },
+  });
+  const markPlayback = useMutation({
+    mutationFn: () => ipc.playbackMarks.mark(videoId),
+    onSuccess: (marks) => {
+      qc.setQueryData(qk.playbackMarks(videoId), marks);
+      const filler = marks.filter((mark) => mark.kind === "filler").length;
+      const key = marks.filter((mark) => mark.kind === "key").length;
+      setMarkStatus(
+        filler + key === 0
+          ? t("transcript.markPlaybackNone")
+          : t("transcript.markPlaybackDone", { filler, key }),
+      );
+    },
+  });
   const requestSeek = usePlayer((s) => s.requestSeek);
   // 字幕翻译：译文存在本地库里，播放器字幕和这里的双语文稿共用。
   const captionMode = useCaptionPrefs((s) => s.mode);
@@ -186,6 +297,7 @@ export function TranscriptPanel({ videoId }: { videoId: string }) {
     onSuccess: () => {
       // 翻完直接切到双语，免得用户还要去找开关。
       if (useCaptionPrefs.getState().mode === "original") setCaptionMode("bilingual");
+      setTranslateStatus(t("transcript.translateDone"));
     },
     onSettled: () => {
       translateRequest.current = null;
@@ -213,6 +325,27 @@ export function TranscriptPanel({ videoId }: { videoId: string }) {
   // 「跟随播放」显式开关：默认开。手滚暂停跟随的隐式行为保留，开关是显式覆盖——
   // 想钉住某处看别处时不被打断，而不是等 4 秒超时。
   const [followEnabled, setFollowEnabled] = useState(true);
+  const [manualReading, setManualReading] = useState(false);
+  const [organizeOpen, setOrganizeOpen] = useState(false);
+  const manualReadingTimerRef = useRef<number | undefined>(undefined);
+  const markManualScroll = useCallback(() => {
+    userScrollRef.current = Date.now();
+    setManualReading(true);
+    if (manualReadingTimerRef.current) {
+      window.clearTimeout(manualReadingTimerRef.current);
+    }
+    manualReadingTimerRef.current = window.setTimeout(() => {
+      manualReadingTimerRef.current = undefined;
+      setManualReading(false);
+    }, FOLLOW_PAUSE_MS);
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (manualReadingTimerRef.current) {
+        window.clearTimeout(manualReadingTimerRef.current);
+      }
+    };
+  }, []);
   // 文稿内搜索：open 后出现搜索行；命中高亮 + 上一处/下一处跳转。
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -289,51 +422,8 @@ export function TranscriptPanel({ videoId }: { videoId: string }) {
   }
   const editDirty = editingId != null && draft !== editOriginalTextRef.current;
 
-  // 跟随播放：订阅进度，只在活动行真正变化时 setState，避免每个 tick 重渲染可见行。
-  useEffect(() => {
-    const compute = (ms: number) => {
-      const idx = findActiveSegmentIndex(rows, ms);
-      setActiveRowIndex((prev) => (prev === idx ? prev : idx));
-    };
-    compute(usePlayer.getState().currentMs);
-    return usePlayer.subscribe((state, previousState) => {
-      if (state.currentMs !== previousState.currentMs) compute(state.currentMs);
-    });
-  }, [rows]);
-
-  // 手动滚动打时间戳：wheel / 触摸滑动 / 滚动条拖拽 / 键盘翻页都算。程序化 scrollTo
-  // 不触发这些事件，只捕获真实手滚。滚动条拖拽不产生 wheel，只能靠「pointer 按住期间
-  // 出现的 scroll 事件」识别（见 onScroll）。
-  // 依赖 hasRows：字幕异步到达前 scroller 尚未挂载（组件早退），到达后需重跑本效果补挂监听。
-  const pointerDownRef = useRef(false);
-  const hasRows = rows.length > 0;
-  useEffect(() => {
-    const el = scrollerRef.current;
-    if (!el) return;
-    const mark = () => {
-      userScrollRef.current = Date.now();
-    };
-    const pointerDown = () => {
-      pointerDownRef.current = true;
-    };
-    const pointerUp = () => {
-      pointerDownRef.current = false;
-    };
-    el.addEventListener("wheel", mark, { passive: true });
-    el.addEventListener("touchmove", mark, { passive: true });
-    el.addEventListener("pointerdown", pointerDown, { passive: true });
-    el.addEventListener("keydown", mark);
-    window.addEventListener("pointerup", pointerUp, { passive: true });
-    return () => {
-      el.removeEventListener("wheel", mark);
-      el.removeEventListener("touchmove", mark);
-      el.removeEventListener("pointerdown", pointerDown);
-      el.removeEventListener("keydown", mark);
-      window.removeEventListener("pointerup", pointerUp);
-    };
-  }, [hasRows]);
-
   // 活动行居中（原生 scrollTo 不做量高回改，故不抽搐）。被跟随播放与搜索跳转共用。
+  // U02：目标行若位于屏外 content-visibility:auto 分块内，先解除该块的跳过渲染，确保量出真实行偏移而非块顶预估偏移。
   const centerOnRow = useCallback(
     (rowIndex: number) => {
       const scroller = scrollerRef.current;
@@ -341,6 +431,10 @@ export function TranscriptPanel({ videoId }: { videoId: string }) {
         `[data-row="${rowIndex}"]`,
       );
       if (!scroller || !row) return;
+      const chunk = row.closest<HTMLElement>(".ca-transcript-chunk");
+      if (chunk && chunk.style.contentVisibility !== "visible") {
+        chunk.style.contentVisibility = "visible";
+      }
       const sRect = scroller.getBoundingClientRect();
       const rRect = row.getBoundingClientRect();
       const target =
@@ -363,17 +457,85 @@ export function TranscriptPanel({ videoId }: { videoId: string }) {
     [],
   );
 
-  // 跟随播放：活动行变化时放回视区中线（编辑时不打扰用户）。刚手动滚过则暂停；
+  // 跟随播放：订阅进度，只在活动行真正变化时 setState，避免每个 tick 重渲染可见行。
+  // 主动点击视频跳转（seekRequest 变化）时解除手滚暂停并立即对齐目标句（U02）。
+  useEffect(() => {
+    const compute = (ms: number) => {
+      const idx = findActiveSegmentIndex(rows, ms);
+      setActiveRowIndex((prev) => (prev === idx ? prev : idx));
+      return idx;
+    };
+    compute(usePlayer.getState().currentMs);
+    return usePlayer.subscribe((state, previousState) => {
+      if (state.seekRequest !== previousState.seekRequest && state.seekRequest != null) {
+        userScrollRef.current = 0;
+        setManualReading(false);
+        const idx = compute(state.seekRequest.ms);
+        if (followEnabled && idx >= 0) {
+          requestAnimationFrame(() => centerOnRow(idx));
+        }
+        return;
+      }
+      if (state.currentMs !== previousState.currentMs) compute(state.currentMs);
+    });
+  }, [rows, followEnabled, centerOnRow]);
+
+  // 手动滚动打时间戳：wheel / 触摸滑动 / 滚动条拖拽 / 键盘翻页都算。程序化 scrollTo
+  // 不触发这些事件，只捕获真实手滚。滚动条拖拽不产生 wheel，只能靠「pointer 按住期间
+  // 出现的 scroll 事件」识别（见 onScroll）。
+  // 依赖 hasRows：字幕异步到达前 scroller 尚未挂载（组件早退），到达后需重跑本效果补挂监听。
+  const pointerDownRef = useRef(false);
+  const hasRows = rows.length > 0;
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    const mark = () => {
+      markManualScroll();
+    };
+    const pointerDown = () => {
+      pointerDownRef.current = true;
+    };
+    const pointerUp = () => {
+      pointerDownRef.current = false;
+    };
+    el.addEventListener("wheel", mark, { passive: true });
+    el.addEventListener("touchmove", mark, { passive: true });
+    el.addEventListener("pointerdown", pointerDown, { passive: true });
+    el.addEventListener("keydown", mark);
+    window.addEventListener("pointerup", pointerUp, { passive: true });
+    return () => {
+      el.removeEventListener("wheel", mark);
+      el.removeEventListener("touchmove", mark);
+      el.removeEventListener("pointerdown", pointerDown);
+      el.removeEventListener("keydown", mark);
+      window.removeEventListener("pointerup", pointerUp);
+    };
+  }, [hasRows, markManualScroll]);
+
+  // 跟随播放：活动行变化时放回视区中线（编辑/搜索/划选时不打扰用户）。刚手动滚过则暂停；
   // 关闭开关后完全不跟随——手滚暂停的隐式行为叠加在显式开关之上。
   useEffect(() => {
-    if (!followEnabled || activeRowIndex < 0 || editingId != null) return;
+    if (
+      !followEnabled ||
+      activeRowIndex < 0 ||
+      editingId != null ||
+      askAnchor != null ||
+      (searchOpen && searchQuery.trim().length > 0)
+    ) {
+      return;
+    }
     if (Date.now() - userScrollRef.current < FOLLOW_PAUSE_MS) return;
     centerOnRow(activeRowIndex);
-  }, [followEnabled, activeRowIndex, editingId, centerOnRow]);
+  }, [followEnabled, activeRowIndex, editingId, askAnchor, searchOpen, searchQuery, centerOnRow]);
 
   // 重新开启跟随：立即回到当前句，而不是等下一次换句才动。
   function setFollow(next: boolean) {
     setFollowEnabled(next);
+    setManualReading(false);
+    if (manualReadingTimerRef.current) {
+      window.clearTimeout(manualReadingTimerRef.current);
+      manualReadingTimerRef.current = undefined;
+    }
     if (next) {
       userScrollRef.current = 0;
       requestAnimationFrame(() => centerOnRow(activeRowIndex));
@@ -467,7 +629,7 @@ export function TranscriptPanel({ videoId }: { videoId: string }) {
     const scroller = scrollerRef.current;
     if (!scroller) return;
     // pointer 按住期间的滚动 = 拖滚动条（wheel/touchmove 捕获不到），也算手动滚动。
-    if (pointerDownRef.current) userScrollRef.current = Date.now();
+    if (pointerDownRef.current) markManualScroll();
     savedScrollTop.current = scroller.scrollTop;
     if (saveTimer.current) return;
     saveTimer.current = window.setTimeout(() => {
@@ -528,6 +690,17 @@ export function TranscriptPanel({ videoId }: { videoId: string }) {
     },
   });
 
+  const videoJobs = useJobs((s) => s.byVideo[videoId]);
+  const activeJob = videoJobs ? currentStage(videoJobs) : undefined;
+  const activeJobDescription =
+    activeJob && (activeJob.status === "running" || activeJob.status === "pending")
+      ? `${stageMessage(activeJob, t)}${
+          activeJob.status === "running" && activeJob.progress > 0
+            ? ` (${Math.round(activeJob.progress * 100)}%)`
+            : ""
+        }`
+      : undefined;
+
   if (transcriptQuery.isPending) {
     return <TextSkeleton lines={6} label={t("transcript.loading")} />;
   }
@@ -547,71 +720,65 @@ export function TranscriptPanel({ videoId }: { videoId: string }) {
       <PanelEmptyState
         icon={<Captions className="h-7 w-7" />}
         title={t("transcript.emptyTitle")}
-        description={t("transcript.emptyDescription")}
+        description={activeJobDescription ?? t("transcript.emptyDescription")}
       />
     );
   }
 
+  const keyMarkCount = playbackMarkList.filter((m) => m.kind === "key").length;
+  const fillerMarkCount = playbackMarkList.filter((m) => m.kind === "filler").length;
+  const isOrganizeBusy =
+    optimizeSentences.isPending || reviewTranscript.isPending || markPlayback.isPending || translate.isPending;
+  const runningStatusText = optimizeSentences.isPending
+    ? t("transcript.optimizingSentences")
+    : reviewTranscript.isPending
+      ? t("transcript.reviewingTranscript")
+      : markPlayback.isPending
+        ? t("transcript.markingPlayback")
+        : translate.isPending
+          ? translateProgress && translateProgress.total > 0
+            ? t("transcript.translateProgress", {
+                done: translateProgress.done,
+                total: translateProgress.total,
+              })
+            : t("transcript.translating")
+          : "";
+  const statusBannerText = runningStatusText || optimizeStatus || reviewStatus || markStatus || translateStatus;
+
   return (
     <div className="flex h-full flex-col text-[var(--text-normal)]">
-      <div className="flex flex-none flex-col border-b border-[var(--border-subtle)]">
+      <div className="flex flex-none flex-col border-b border-[var(--border-subtle)] bg-[var(--surface-panel)]">
+        {/* 单行工具条（D03）：跟随状态 + 当前句/时间定位 + 搜索 / 整理文稿 / 导出 */}
         <div className="flex items-center gap-2 px-3 py-1.5 text-xs">
           <button
             type="button"
-            onClick={() => setFollow(!followEnabled)}
+            onClick={() => setFollow(manualReading ? true : !followEnabled)}
             aria-pressed={followEnabled}
-            title={followEnabled ? t("transcript.followOff") : t("transcript.followOn")}
-            className={`ca-touch-44 inline-flex items-center gap-1 rounded px-1.5 py-1 font-medium transition-colors ${
-              followEnabled
-                ? "text-[var(--accent-text)]"
-                : "text-[var(--text-muted)] hover:text-[var(--text-normal)]"
+            title={followEnabled && !manualReading ? t("transcript.followOff") : t("transcript.followOn")}
+            className={`ca-touch-44 inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 font-medium transition-colors ${
+              followEnabled && !manualReading
+                ? "bg-[var(--accent-weak)] text-[var(--accent-text)]"
+                : "text-[var(--text-muted)] hover:bg-[var(--surface-card-hover)] hover:text-[var(--text-normal)]"
             }`}
           >
-            {followEnabled ? (
-              <LocateFixed aria-hidden="true" className="h-3.5 w-3.5" />
+            {followEnabled && !manualReading ? (
+              <LocateFixed aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
             ) : (
-              <Locate aria-hidden="true" className="h-3.5 w-3.5" />
+              <Locate aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
             )}
-            {t("transcript.follow")}
+            {!followEnabled
+              ? t("transcript.followReturnToCurrent")
+              : manualReading
+                ? t("transcript.followManualReading")
+                : t("transcript.follow")}
           </button>
-          <span className="hidden min-w-0 truncate text-[var(--text-faint)] sm:block">
-            {t("transcript.rowOf", { current: activeRowIndex + 1, total: rows.length })}
-            {" · "}
-            <TranscriptPosition />
+          <span
+            className="hidden min-w-0 shrink-0 whitespace-nowrap tabular-nums text-[var(--text-faint)] sm:inline"
+            title={t("transcript.rowOf", { current: Math.max(1, activeRowIndex + 1), total: rows.length })}
+          >
+            {Math.max(1, activeRowIndex + 1)} / {rows.length}
           </span>
-          <div className="ml-auto flex items-center gap-0.5">
-            <select
-              aria-label={t("transcript.translateLang")}
-              value={translationLang}
-              disabled={translate.isPending}
-              onChange={(event) => setTranslationLang(event.target.value as TranslationLang)}
-              className="h-7 rounded-md border-0 bg-transparent px-1 text-xs text-[var(--text-muted)] hover:bg-[var(--surface-card-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
-            >
-              {TRANSLATION_LANGS.map((lang) => (
-                <option key={lang} value={lang}>
-                  {t(`transcript.translateLangs.${lang}`)}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              onClick={() => {
-                if (translate.isPending) {
-                  if (translateRequest.current) void ipc.translation.cancel(translateRequest.current);
-                } else {
-                  translate.mutate();
-                }
-              }}
-              title={translate.isPending ? t("transcript.translateStop") : t("transcript.translateTitle")}
-              className="ca-touch-44 inline-flex h-8 items-center gap-1 rounded-md px-1.5 text-xs text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-card-hover)] hover:text-[var(--text-strong)]"
-            >
-              <Languages aria-hidden="true" className="h-4 w-4" />
-              {translate.isPending
-                ? translateProgress && translateProgress.total > 0
-                  ? t("transcript.translateProgress", { done: translateProgress.done, total: translateProgress.total })
-                  : t("transcript.translating")
-                : t("transcript.translate")}
-            </button>
+          <div className="ml-auto flex shrink-0 items-center gap-1">
             <button
               ref={searchTriggerRef}
               type="button"
@@ -622,13 +789,40 @@ export function TranscriptPanel({ videoId }: { videoId: string }) {
               aria-pressed={searchOpen}
               aria-label={searchOpen ? t("transcript.closeSearch") : t("transcript.searchInTranscript")}
               title={searchOpen ? t("transcript.closeSearch") : t("transcript.searchInTranscript")}
-              className={`ca-touch-44 grid h-8 w-8 place-items-center rounded-md transition-colors ${
+              className={`ca-touch-44 inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 font-medium transition-colors ${
                 searchOpen
                   ? "bg-[var(--accent-weak)] text-[var(--accent-text)]"
                   : "text-[var(--text-muted)] hover:bg-[var(--surface-card-hover)] hover:text-[var(--text-strong)]"
               }`}
             >
-              <Search aria-hidden="true" className="h-4 w-4" />
+              <Search aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+              <span aria-hidden="true">{t("transcript.searchShort")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setOrganizeOpen((prev) => !prev)}
+              aria-expanded={organizeOpen}
+              title={
+                playbackMarkList.length > 0
+                  ? `${t("transcript.organizeTitle")}（${t("transcript.marksSummary", { key: keyMarkCount, filler: fillerMarkCount })}）`
+                  : t("transcript.organizeTitle")
+              }
+              className={`ca-touch-44 inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 font-medium transition-colors ${
+                organizeOpen || isOrganizeBusy
+                  ? "bg-[var(--accent-weak)] text-[var(--accent-text)]"
+                  : "text-[var(--text-muted)] hover:bg-[var(--surface-card-hover)] hover:text-[var(--text-strong)]"
+              }`}
+            >
+              <span>{t("transcript.organize")}</span>
+              {playbackMarkList.length > 0 && (
+                <span className="rounded bg-[var(--surface-card-hover)] px-1 py-0.5 text-[10px] tabular-nums text-[var(--text-muted)]">
+                  {keyMarkCount + fillerMarkCount}
+                </span>
+              )}
+              <ChevronDown
+                aria-hidden="true"
+                className={`h-3 w-3 shrink-0 transition-transform ${organizeOpen ? "rotate-180" : ""}`}
+              />
             </button>
             <ExportMenu
               items={[
@@ -638,6 +832,154 @@ export function TranscriptPanel({ videoId }: { videoId: string }) {
             />
           </div>
         </div>
+        {/* 整理文稿收纳层（D03）：分句优化 / 复查字幕 / 标记无用和重点 / 翻译 */}
+        <div
+          data-open={organizeOpen ? "true" : "false"}
+          className="ca-transcript-organize-popover flex flex-wrap items-center gap-1.5 border-t border-[var(--border-faint)] bg-[var(--surface-app)]/55 px-3 py-1.5 text-xs"
+        >
+          <button
+            type="button"
+            disabled={optimizeSentences.isPending || rows.length === 0}
+            onClick={() => {
+              if (optimizeSentences.isPending) return;
+              setOptimizeStatus("");
+              optimizeSentences.mutate();
+            }}
+            title={t("transcript.optimizeSentencesTitle")}
+            className="ca-touch-44 inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-subtle)] bg-[var(--surface-panel)] px-2.5 text-xs font-medium text-[var(--text-normal)] shadow-[var(--shadow-raise)] transition-colors hover:bg-[var(--surface-card-hover)] hover:text-[var(--text-strong)] disabled:opacity-35"
+          >
+            {optimizeSentences.isPending
+              ? t("transcript.optimizingSentences")
+              : t("transcript.optimizeSentences")}
+          </button>
+          <button
+            type="button"
+            disabled={reviewTranscript.isPending || rows.length === 0}
+            onClick={() => {
+              if (reviewTranscript.isPending) return;
+              void (async () => {
+                if (reviewQuery.data) {
+                  const ok = await confirmDialog(t("transcript.reviewConfirm"), {
+                    title: t("transcript.reviewConfirmTitle"),
+                    kind: "warning",
+                    okLabel: t("transcript.reviewConfirmAction"),
+                    cancelLabel: t("transcript.cancel"),
+                  });
+                  if (!ok) return;
+                }
+                setReviewStatus("");
+                reviewTranscript.mutate();
+              })();
+            }}
+            title={t("transcript.reviewTranscriptTitle")}
+            className="ca-touch-44 inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-subtle)] bg-[var(--surface-panel)] px-2.5 text-xs font-medium text-[var(--text-normal)] shadow-[var(--shadow-raise)] transition-colors hover:bg-[var(--surface-card-hover)] hover:text-[var(--text-strong)] disabled:opacity-35"
+          >
+            {reviewTranscript.isPending
+              ? t("transcript.reviewingTranscript")
+              : reviewQuery.data
+                ? t("transcript.rereviewTranscript")
+                : t("transcript.reviewTranscript")}
+          </button>
+          <button
+            type="button"
+            disabled={markPlayback.isPending || rows.length === 0}
+            onClick={() => {
+              if (markPlayback.isPending) return;
+              void (async () => {
+                if (playbackMarkList.length > 0) {
+                  const ok = await confirmDialog(t("transcript.markPlaybackConfirm"), {
+                    title: t("transcript.markPlaybackConfirmTitle"),
+                    kind: "warning",
+                    okLabel: t("transcript.markPlaybackConfirmAction"),
+                    cancelLabel: t("transcript.cancel"),
+                  });
+                  if (!ok) return;
+                }
+                setMarkStatus("");
+                markPlayback.mutate();
+              })();
+            }}
+            title={t("transcript.markPlaybackTitle")}
+            className="ca-touch-44 inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-subtle)] bg-[var(--surface-panel)] px-2.5 text-xs font-medium text-[var(--text-normal)] shadow-[var(--shadow-raise)] transition-colors hover:bg-[var(--surface-card-hover)] hover:text-[var(--text-strong)] disabled:opacity-35"
+          >
+            {markPlayback.isPending
+              ? t("transcript.markingPlayback")
+              : playbackMarkList.length > 0
+                ? t("transcript.remarkPlayback")
+                : t("transcript.markPlayback")}
+          </button>
+          <div className="ml-auto inline-flex h-7 shrink-0 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--surface-panel)] p-0.5 shadow-[var(--shadow-raise)]">
+            <select
+              aria-label={t("transcript.translateLang")}
+              value={translationLang}
+              disabled={translate.isPending}
+              onChange={(event) => setTranslationLang(event.target.value as TranslationLang)}
+              className="h-6 shrink-0 cursor-pointer rounded-[5px] border-0 bg-transparent pl-2 pr-1 text-xs font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-card-hover)] hover:text-[var(--text-strong)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
+            >
+              {TRANSLATION_LANGS.map((lang) => (
+                <option key={lang} value={lang}>
+                  {t(`transcript.translateLangs.${lang}`)}
+                </option>
+              ))}
+            </select>
+            <span aria-hidden="true" className="mx-0.5 h-3.5 w-px shrink-0 bg-[var(--border-faint)]" />
+            <button
+              type="button"
+              onClick={() => {
+                if (translate.isPending) {
+                  if (translateRequest.current) void ipc.translation.cancel(translateRequest.current);
+                  return;
+                }
+                void (async () => {
+                  if ((translationsQuery.data?.length ?? 0) > 0) {
+                    const ok = await confirmDialog(t("transcript.translateConfirm"), {
+                      title: t("transcript.translateConfirmTitle"),
+                      kind: "warning",
+                      okLabel: t("transcript.translateConfirmAction"),
+                      cancelLabel: t("transcript.cancel"),
+                    });
+                    if (!ok) return;
+                  }
+                  setTranslateStatus("");
+                  translate.mutate();
+                })();
+              }}
+              title={translate.isPending ? t("transcript.translateStop") : t("transcript.translateTitle")}
+              className="ca-touch-44 inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-[5px] px-2 text-xs font-medium text-[var(--text-normal)] transition-colors hover:bg-[var(--surface-card-hover)] hover:text-[var(--text-strong)]"
+            >
+              <Languages aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              {translate.isPending
+                ? translateProgress && translateProgress.total > 0
+                  ? t("transcript.translateProgress", { done: translateProgress.done, total: translateProgress.total })
+                  : t("transcript.translating")
+                : t("transcript.translate")}
+            </button>
+          </div>
+        </div>
+        {/* 独立状态条（D03）：任务执行中、完成或异常时常驻展示 */}
+        {(statusBannerText || optimizeSentences.isError || markPlayback.isError || reviewTranscript.isError) && (
+          <div className="border-t border-[var(--border-subtle)] px-3 py-1.5">
+            {optimizeSentences.isError ? (
+              <ErrorNote error={optimizeSentences.error} onRetry={() => optimizeSentences.mutate()} />
+            ) : null}
+            {markPlayback.isError ? (
+              <ErrorNote error={markPlayback.error} onRetry={() => markPlayback.mutate()} />
+            ) : null}
+            {reviewTranscript.isError ? (
+              <ErrorNote error={reviewTranscript.error} onRetry={() => reviewTranscript.mutate()} />
+            ) : null}
+            {!optimizeSentences.isError && !markPlayback.isError && !reviewTranscript.isError && statusBannerText ? (
+              <p
+                role="status"
+                className={`text-xs leading-relaxed ${
+                  isOrganizeBusy ? "text-[var(--accent-text)]" : "text-[var(--status-ok)]"
+                }`}
+              >
+                {statusBannerText}
+              </p>
+            ) : null}
+          </div>
+        )}
         {searchOpen && (
           <div
             data-system-back-layer
@@ -781,6 +1123,7 @@ export function TranscriptPanel({ videoId }: { videoId: string }) {
               active={index === activeRowIndex}
               highlight={deferredHighlight}
               currentMatch={searchMatches[matchIndex] === index}
+              mark={markForSegment(playbackMarkList, segment.start_ms)}
               translation={
                 captionMode === "original" ? undefined : translationByIdx.get(segment.segment_idx)
               }
@@ -835,6 +1178,25 @@ export function TranscriptPanel({ videoId }: { videoId: string }) {
               {t("transcript.clozeCard")}
             </Button>
           )}
+          <Button
+            type="button"
+            size="sm"
+            className="shadow-[var(--shadow-pop)]"
+            onClick={() => {
+              const prefix =
+                askAnchor.startMs != null ? `[${formatMs(askAnchor.startMs)}] ` : "";
+              void import("@/lib/notesCoordinator").then(({ notesCoordinator }) =>
+                notesCoordinator
+                  .appendAnswer(videoId, `> ${prefix}${askAnchor.text}`)
+                  .then(() => {
+                    qc.invalidateQueries({ queryKey: qk.artifact("notes", videoId) });
+                  }),
+              );
+              closeAskAnchor();
+            }}
+          >
+            {t("transcript.appendToNotes", "摘入笔记")}
+          </Button>
         </div>
       )}
       {clozeAdded && (

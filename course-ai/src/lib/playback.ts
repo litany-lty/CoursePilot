@@ -9,16 +9,115 @@ type StoredProgress = Pick<VideoProgress, "position_ms" | "duration_ms">;
 // 首页据此在封面上显示「看到哪了」的进度条，并补全 DB 里缺失的时长。
 const POS_PREFIX = "video-pos:";
 const DUR_PREFIX = "video-dur:";
-// - course-ai-last-video:<courseId>  该课程最近打开的视频（「继续上次」横幅的依据）
-const LAST_VIDEO_PREFIX = "course-ai-last-video:";
+// - quick-learning-last-video:<courseId>  该课程最近打开的视频（「继续上次」横幅的依据）
+const LAST_VIDEO_PREFIX = "quick-learning-last-video:";
+const PLAYBACK_HISTORY_KEY = "quick-learning-playback-history";
+
+/** 历史学习记录最大保留条数（最近 50 条）。 */
+export const MAX_PLAYBACK_HISTORY = 50;
+
+export interface PlaybackHistoryItem {
+  videoId: string;
+  courseId: string;
+  updatedAt: number;
+  positionSec?: number;
+  durationSec?: number;
+  ratio?: number;
+}
 
 export const posKey = (id: string) => POS_PREFIX + id;
 export const durKey = (id: string) => DUR_PREFIX + id;
 export const lastVideoKey = (courseId: string) => LAST_VIDEO_PREFIX + courseId;
 
+const LEGACY_LAST_VIDEO_PREFIX = ["course", "ai", "last", "video:"].join("-");
+
+export function readPlaybackHistory(): PlaybackHistoryItem[] {
+  try {
+    const raw = localStorage.getItem(PLAYBACK_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is PlaybackHistoryItem =>
+          Boolean(
+            item &&
+              typeof item.videoId === "string" &&
+              typeof item.courseId === "string" &&
+              typeof item.updatedAt === "number",
+          ),
+      )
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, MAX_PLAYBACK_HISTORY);
+  } catch {
+    return [];
+  }
+}
+
+export function recordPlaybackHistory(
+  courseId: string,
+  videoId: string,
+  updatedAt = Date.now(),
+  positionSecOverride?: number,
+  durationSecOverride?: number,
+): void {
+  if (!courseId || !videoId) return;
+  try {
+    const prog = readPlaybackProgress(videoId);
+    const positionSec = positionSecOverride ?? prog.positionSec;
+    const durationSec = durationSecOverride ?? prog.durationSec;
+    const ratio = durationSec > 0 ? Math.min(1, Math.max(0, positionSec / durationSec)) : prog.ratio;
+    const existing = readPlaybackHistory().filter((item) => item.videoId !== videoId);
+    const next: PlaybackHistoryItem[] = [
+      {
+        videoId,
+        courseId,
+        updatedAt,
+        positionSec,
+        durationSec,
+        ratio,
+      },
+      ...existing,
+    ].slice(0, MAX_PLAYBACK_HISTORY);
+    localStorage.setItem(PLAYBACK_HISTORY_KEY, JSON.stringify(next));
+  } catch {
+    // localStorage 不可用时静默忽略
+  }
+}
+
+export function touchPlaybackHistoryVideo(
+  videoIdOrCourseId: string,
+  updatedAtOrVideoId: number | string = Date.now(),
+  positionMs?: number,
+  durationMs?: number,
+  lastStudiedAt?: number | null,
+): void {
+  if (!videoIdOrCourseId) return;
+  try {
+    if (typeof updatedAtOrVideoId === "string") {
+      const courseId = videoIdOrCourseId;
+      const videoId = updatedAtOrVideoId;
+      const posSec = (positionMs ?? 0) > 0 ? (positionMs ?? 0) / 1000 : undefined;
+      const durSec = (durationMs ?? 0) > 0 ? (durationMs ?? 0) / 1000 : undefined;
+      const ts = lastStudiedAt && lastStudiedAt > 0 ? lastStudiedAt : Date.now();
+      recordPlaybackHistory(courseId, videoId, ts, posSec, durSec);
+      return;
+    }
+    const existing = readPlaybackHistory();
+    const matched = existing.find((item) => item.videoId === videoIdOrCourseId);
+    if (!matched) return;
+    recordPlaybackHistory(matched.courseId, videoIdOrCourseId, updatedAtOrVideoId);
+  } catch {
+    // ignore
+  }
+}
+
 export function readLastVideoId(courseId: string): string | null {
   try {
-    return localStorage.getItem(lastVideoKey(courseId));
+    return (
+      localStorage.getItem(lastVideoKey(courseId)) ??
+      localStorage.getItem(LEGACY_LAST_VIDEO_PREFIX + courseId)
+    );
   } catch {
     return null;
   }
@@ -27,6 +126,7 @@ export function readLastVideoId(courseId: string): string | null {
 export function writeLastVideoId(courseId: string, videoId: string) {
   try {
     localStorage.setItem(lastVideoKey(courseId), videoId);
+    recordPlaybackHistory(courseId, videoId);
   } catch {
     // localStorage 不可用时静默放弃（只是少个横幅）。
   }
@@ -52,6 +152,7 @@ export interface PlaybackProgress {
 export function syncPlaybackProgress(videoId: string): void {
   const { positionSec, durationSec } = readPlaybackProgress(videoId);
   if (positionSec <= 0) return;
+  touchPlaybackHistoryVideo(videoId);
   try {
     // 同步是「顺手」的事：无论 IPC 不可用还是写库失败，都不该影响播放与卸载。
     void ipc.stats

@@ -1,6 +1,7 @@
 use crate::commands::courses::AppState;
 use crate::commands::settings::get_setting;
 use crate::error::{AppError, AppResult};
+use crate::jobs::{self, JobEvent};
 use crate::llm::factory::build_provider;
 use crate::llm::keychain;
 use crate::llm::profiles::{parse_profiles, parse_routing, resolve_profile, AiTask, LlmProfile};
@@ -8,7 +9,7 @@ use crate::pipeline::ai;
 use serde::Serialize;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 /// Releases the per-video/task generation slot even if provider code returns an
 /// error or unwinds. The shared AppState registry also covers separate webviews.
@@ -287,13 +288,13 @@ async fn provider_for(state: &AppState, task: AiTask) -> AppResult<(crate::llm::
     })
 }
 
-#[tauri::command]
-pub async fn cmd_generate_ai(
-    state: State<'_, AppState>,
-    video_id: String,
-    task: String, // "chapters" | "notes" | "summary" | "quiz" | "mindmap"
+pub async fn generate_ai_stage(
+    app: &AppHandle,
+    state: &AppState,
+    video_id: &str,
+    task: &str, // "chapters" | "notes" | "summary" | "quiz" | "mindmap"
 ) -> AppResult<()> {
-    let ai_task = match task.as_str() {
+    let ai_task = match task {
         "chapters" => AiTask::Chapters,
         "notes" => AiTask::Notes,
         "summary" => AiTask::Summary,
@@ -303,39 +304,158 @@ pub async fn cmd_generate_ai(
     };
     // React Query prevents duplicate clicks in one window; this process-wide slot
     // is the final defense for two windows/webviews invoking the same paid task.
-    let _registration = register_ai_generation(&state, &video_id, &task)?;
-    let (provider, model) = provider_for(&state, ai_task).await?;
+    let _registration = register_ai_generation(state, video_id, task)?;
     let db = state.db.clone();
-    match ai_task {
-        AiTask::Chapters => {
-            ai::generate_chapters(&db, &provider, &model, &video_id, None).await?;
+    let _ = jobs::ensure_jobs(&db, video_id).await;
+    let existing_job = sqlx::query_as::<_, jobs::Job>(
+        "SELECT * FROM processing_jobs WHERE video_id=? AND stage=?",
+    )
+    .bind(video_id)
+    .bind(task)
+    .fetch_optional(&db.pool)
+    .await?;
+    if let Some(job) = &existing_job {
+        jobs::start(&db, &job.id).await?;
+        let _ = jobs::update_progress(&db, &job.id, 0.02, Some("准备讲稿")).await;
+        jobs::emit_update(
+            app,
+            JobEvent {
+                video_id: video_id.to_string(),
+                job_id: job.id.clone(),
+                stage: task.to_string(),
+                status: "running".into(),
+                progress: 0.02,
+                message: Some("准备讲稿".into()),
+            },
+        );
+    }
+
+    let sink_box: Option<Box<dyn Fn(f64, &str) + Send + Sync>> = existing_job.as_ref().map(|job| {
+        let app = app.clone();
+        let db = db.clone();
+        let video_id = video_id.to_string();
+        let job_id = job.id.clone();
+        let stage = task.to_string();
+        Box::new(move |at: f64, message: &str| {
+            let db_clone = db.clone();
+            let job_clone = job_id.clone();
+            let msg_owned = message.to_string();
+            tauri::async_runtime::spawn(async move {
+                let _ = jobs::update_progress(&db_clone, &job_clone, at, Some(&msg_owned)).await;
+            });
+            jobs::emit_update(
+                &app,
+                JobEvent {
+                    video_id: video_id.clone(),
+                    job_id: job_id.clone(),
+                    stage: stage.clone(),
+                    status: "running".into(),
+                    progress: at,
+                    message: Some(message.to_string()),
+                },
+            );
+        }) as Box<dyn Fn(f64, &str) + Send + Sync>
+    });
+    let progress_ref: ai::Progress<'_> = sink_box
+        .as_deref()
+        .map(|f| f as &(dyn Fn(f64, &str) + Send + Sync));
+
+    let result: AppResult<()> = async {
+        let (provider, model) = provider_for(state, ai_task).await?;
+        match ai_task {
+            AiTask::Chapters => {
+                ai::generate_chapters(&db, &provider, &model, video_id, progress_ref).await?;
+                if crate::commands::playback_marks::generate_playback_marks(&db, video_id, true)
+                    .await
+                    .is_err()
+                {
+                    let _ =
+                        crate::commands::playback_marks::generate_playback_marks_fast(&db, video_id)
+                            .await;
+                }
+                let _ = app.emit("playback-marks:updated", video_id);
+            }
+            AiTask::Notes => {
+                ai::generate_notes(&db, &provider, &model, video_id, progress_ref).await?
+            }
+            AiTask::Summary => {
+                ai::generate_summary(&db, &provider, &model, video_id, progress_ref).await?;
+                if crate::commands::playback_marks::generate_playback_marks(&db, video_id, true)
+                    .await
+                    .is_err()
+                {
+                    let _ =
+                        crate::commands::playback_marks::generate_playback_marks_fast(&db, video_id)
+                            .await;
+                }
+                let _ = app.emit("playback-marks:updated", video_id);
+            }
+            AiTask::Quiz => {
+                ai::generate_quiz(&db, &provider, &model, video_id, progress_ref).await?
+            }
+            AiTask::Mindmap => {
+                ai::generate_mindmap(&db, &provider, &model, video_id, progress_ref).await?
+            }
+            AiTask::Rag | AiTask::Correction | AiTask::Assistant | AiTask::Digest => {
+                unreachable!("unsupported tasks are rejected before generation")
+            }
         }
-        AiTask::Notes => ai::generate_notes(&db, &provider, &model, &video_id, None).await?,
-        AiTask::Summary => ai::generate_summary(&db, &provider, &model, &video_id, None).await?,
-        AiTask::Quiz => ai::generate_quiz(&db, &provider, &model, &video_id, None).await?,
-        AiTask::Mindmap => ai::generate_mindmap(&db, &provider, &model, &video_id, None).await?,
-        AiTask::Rag => {
-            return Err(AppError::Other(
-                "RAG 不通过 cmd_generate_ai 触发；用 cmd_build_embeddings / cmd_rag_query".into(),
-            ))
+        Ok(())
+    }
+    .await;
+
+    match result {
+        Ok(()) => {
+            if let Some(job) = existing_job {
+                let _ = jobs::update_progress(&db, &job.id, 1.0, None).await;
+                jobs::finish(&db, &job.id).await?;
+                jobs::emit_update(
+                    app,
+                    JobEvent {
+                        video_id: video_id.to_string(),
+                        job_id: job.id,
+                        stage: task.to_string(),
+                        status: "done".into(),
+                        progress: 1.0,
+                        message: None,
+                    },
+                );
+            }
+            let _ = app.emit("pipeline:finished", video_id);
+            Ok(())
         }
-        AiTask::Correction => {
-            return Err(AppError::Other(
-                "字幕纠错不通过 cmd_generate_ai 触发；用 cmd_recorrect_transcript".into(),
-            ))
-        }
-        AiTask::Assistant => {
-            return Err(AppError::Other(
-                "全局助手不通过 cmd_generate_ai 触发；用 cmd_assistant_ask".into(),
-            ))
-        }
-        AiTask::Digest => {
-            return Err(AppError::Other(
-                "分块提要是各生成任务的内部步骤，不单独触发".into(),
-            ))
+        Err(error) => {
+            if let Some(job) = existing_job {
+                let message = error.to_string();
+                if let Err(sync_error) = jobs::fail(&db, &job.id, &message).await {
+                    tracing::warn!(%sync_error, "failed to persist manual AI job failure");
+                } else {
+                    jobs::emit_update(
+                        app,
+                        JobEvent {
+                            video_id: video_id.to_string(),
+                            job_id: job.id,
+                            stage: task.to_string(),
+                            status: "failed".into(),
+                            progress: 0.0,
+                            message: Some(message),
+                        },
+                    );
+                }
+            }
+            Err(error)
         }
     }
-    Ok(())
+}
+
+#[tauri::command]
+pub async fn cmd_generate_ai(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    video_id: String,
+    task: String, // "chapters" | "notes" | "summary" | "quiz" | "mindmap"
+) -> AppResult<()> {
+    generate_ai_stage(&app, &state, &video_id, &task).await
 }
 
 #[cfg(test)]

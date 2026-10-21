@@ -242,7 +242,12 @@ pub async fn add_local_video(
 
     let id = Uuid::new_v4().to_string();
     let title = display_title_from_path(&file_path);
-    let data_dir = video_data_dir(&file_path, &id, override_root.as_deref());
+    let default_root = crate::storage::internal_derived_root(db);
+    let data_dir = video_data_dir(
+        &file_path,
+        &id,
+        Some(override_root.as_deref().unwrap_or(&default_root)),
+    );
     std::fs::create_dir_all(&data_dir)?;
     let now = Utc::now().timestamp_millis();
     let order_index: i64 =
@@ -295,6 +300,8 @@ pub async fn add_local_video(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    crate::source_access::save_bookmark_for_video(db, &video.id, &video.course_id, &video.file_path)
+        .await;
 
     Ok(video)
 }
@@ -390,9 +397,12 @@ pub async fn add_local_batch(
     paths: Vec<String>,
 ) -> AppResult<Vec<Video>> {
     ensure_active_course(db, course_id).await?;
+    let override_root = crate::storage::resolve_derived_storage_root(db).await?;
     let mut added = Vec::new();
     for p in paths {
-        if let Ok(v) = add_local_video(db, course_id, PathBuf::from(&p), None).await {
+        if let Ok(v) =
+            add_local_video(db, course_id, PathBuf::from(&p), Some(override_root.clone())).await
+        {
             added.push(v);
         }
     }
@@ -410,30 +420,171 @@ pub async fn list_videos(db: &Db, course_id: &str) -> AppResult<Vec<Video>> {
     .await?)
 }
 
-/// 列表里的一条视频，外加「库里到底有没有文稿」。
+/// 列表里的一条视频，外加「库里到底有没有文稿」和完整预处理汇总。
 ///
-/// 界面要靠它决定菜单给的是「重新纠错」还是「开始处理」，而这件事光看视频行是判断不出来的：
+/// 文稿是否存在仍用于判断能不能重新纠错；预处理入口则始终独立展示。这两件事光看视频行都判断不出来：
 /// 自带字幕的视频在**下载完当场**就打上了字幕标记，那时流水线还没跑、一个字的文稿都没有。
-/// 只看标记的话，菜单会对着一份不存在的文稿提议纠错，而这恰恰是唯一需要「开始处理」的情形。
-#[derive(Serialize, sqlx::FromRow)]
+/// 预处理汇总还必须结合持久队列、各阶段 job 和旧版本留下的实际产物。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PreprocessingStatus {
+    Pending,
+    Queued,
+    Running,
+    Partial,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PreprocessingSummary {
+    pub status: PreprocessingStatus,
+    pub completed: i64,
+    pub total: i64,
+    pub failed: i64,
+    pub stage: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Serialize)]
 pub struct VideoListItem {
-    #[sqlx(flatten)]
     #[serde(flatten)]
     pub video: Video,
     pub has_transcript: bool,
+    pub preprocessing: PreprocessingSummary,
 }
 
-/// 供界面使用的视频列表。比 `list_videos` 多一列「有没有文稿」。
+#[derive(sqlx::FromRow)]
+struct VideoListSnapshot {
+    #[sqlx(flatten)]
+    video: Video,
+    fallback_duration_ms: Option<i64>,
+    has_transcript: bool,
+    job_count: i64,
+    completed: i64,
+    failed: i64,
+    running: i64,
+    canceled: i64,
+    queued: bool,
+    stage: Option<String>,
+    message: Option<String>,
+    legacy_completed: i64,
+}
+
+impl VideoListSnapshot {
+    fn into_item(mut self) -> VideoListItem {
+        if self.video.duration_ms.is_none() {
+            self.video.duration_ms = self.fallback_duration_ms;
+        }
+        let total = crate::jobs::STAGES.len() as i64;
+        let completed = if self.job_count > 0 {
+            self.completed.min(total)
+        } else {
+            self.legacy_completed.min(total)
+        };
+        let failed = if self.job_count > 0 {
+            self.failed
+        } else if self.video.processed_status == "failed" {
+            1
+        } else {
+            0
+        };
+        let status = if self.running > 0 {
+            PreprocessingStatus::Running
+        } else if self.queued {
+            PreprocessingStatus::Queued
+        } else if completed == total {
+            PreprocessingStatus::Done
+        } else if failed > 0 && completed == 0 {
+            PreprocessingStatus::Failed
+        } else if completed > 0 || failed > 0 || self.canceled > 0 {
+            PreprocessingStatus::Partial
+        } else {
+            PreprocessingStatus::Pending
+        };
+        VideoListItem {
+            video: self.video,
+            has_transcript: self.has_transcript,
+            preprocessing: PreprocessingSummary {
+                status,
+                completed,
+                total,
+                failed,
+                stage: self.stage,
+                message: self.message,
+            },
+        }
+    }
+}
+
+/// 供界面使用的视频列表，同时批量聚合文稿和预处理状态，避免逐视频 IPC。
 pub async fn list_videos_for_ui(db: &Db, course_id: &str) -> AppResult<Vec<VideoListItem>> {
-    Ok(sqlx::query_as::<_, VideoListItem>(
-        "SELECT v.*, EXISTS(SELECT 1 FROM transcripts t WHERE t.video_id=v.id) AS has_transcript
-         FROM videos v
-         WHERE v.course_id=? AND v.deleted_at IS NULL
+    let rows = sqlx::query_as::<_, VideoListSnapshot>(
+        "WITH target_videos AS (
+           SELECT * FROM videos WHERE course_id=? AND deleted_at IS NULL
+         ), job_counts AS (
+           SELECT pj.video_id,
+                  COUNT(*) AS job_count,
+                  SUM(pj.status='done') AS completed,
+                  SUM(pj.status='failed') AS failed,
+                  SUM(pj.status='running') AS running,
+                  SUM(pj.status='canceled') AS canceled
+           FROM processing_jobs pj
+           JOIN target_videos v ON v.id=pj.video_id
+           GROUP BY pj.video_id
+         ), focused_jobs AS (
+           SELECT pj.video_id, pj.stage, pj.message,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY pj.video_id
+                    ORDER BY CASE pj.status
+                               WHEN 'running' THEN 0 WHEN 'failed' THEN 1
+                               WHEN 'pending' THEN 2 WHEN 'canceled' THEN 3 ELSE 4
+                             END,
+                             CASE pj.stage
+                               WHEN 'crop' THEN 0 WHEN 'audio' THEN 1 WHEN 'asr' THEN 2
+                               WHEN 'slides' THEN 3 WHEN 'slides_ocr' THEN 4
+                               WHEN 'chapters' THEN 5 WHEN 'summary' THEN 6 WHEN 'notes' THEN 7
+                               WHEN 'quiz' THEN 8 WHEN 'mindmap' THEN 9 ELSE 10
+                             END
+                  ) AS rank
+           FROM processing_jobs pj
+           JOIN target_videos v ON v.id=pj.video_id
+           WHERE pj.status <> 'done'
+         )
+         SELECT v.*,
+                COALESCE(
+                  v.duration_ms,
+                  (SELECT p.duration_ms FROM video_progress p WHERE p.video_id=v.id),
+                  (SELECT MAX(t.end_ms) FROM transcripts t WHERE t.video_id=v.id)
+                ) AS fallback_duration_ms,
+                EXISTS(SELECT 1 FROM transcripts t WHERE t.video_id=v.id) AS has_transcript,
+                COALESCE(j.job_count, 0) AS job_count,
+                COALESCE(j.completed, 0) AS completed,
+                COALESCE(j.failed, 0) AS failed,
+                COALESCE(j.running, 0) AS running,
+                COALESCE(j.canceled, 0) AS canceled,
+                EXISTS(SELECT 1 FROM processing_queue q WHERE q.video_id=v.id) AS queued,
+                f.stage, f.message,
+                CASE WHEN v.processed_status='done' THEN 3
+                     WHEN EXISTS(SELECT 1 FROM transcripts t WHERE t.video_id=v.id) THEN 1
+                     ELSE 0 END
+                + CASE WHEN EXISTS(SELECT 1 FROM slides s WHERE s.video_id=v.id) THEN 1 ELSE 0 END
+                + CASE WHEN EXISTS(SELECT 1 FROM slides s WHERE s.video_id=v.id AND NULLIF(TRIM(s.ocr_text),'') IS NOT NULL) THEN 1 ELSE 0 END
+                + CASE WHEN EXISTS(SELECT 1 FROM chapters c WHERE c.video_id=v.id) THEN 1 ELSE 0 END
+                + CASE WHEN EXISTS(SELECT 1 FROM summaries s WHERE s.video_id=v.id) THEN 1 ELSE 0 END
+                + CASE WHEN EXISTS(SELECT 1 FROM notes n WHERE n.video_id=v.id) THEN 1 ELSE 0 END
+                + CASE WHEN EXISTS(SELECT 1 FROM quizzes q WHERE q.video_id=v.id) THEN 1 ELSE 0 END
+                + CASE WHEN EXISTS(SELECT 1 FROM mindmaps m WHERE m.video_id=v.id) THEN 1 ELSE 0 END
+                  AS legacy_completed
+         FROM target_videos v
+         LEFT JOIN job_counts j ON j.video_id=v.id
+         LEFT JOIN focused_jobs f ON f.video_id=v.id AND f.rank=1
          ORDER BY v.order_index ASC, v.created_at ASC, v.id ASC",
     )
     .bind(course_id)
     .fetch_all(&db.pool)
-    .await?)
+    .await?;
+    Ok(rows.into_iter().map(VideoListSnapshot::into_item).collect())
 }
 
 /// 手动排序：按 ordered_ids 的顺序重写该课程视频的 order_index（0,1,2…）。
@@ -610,6 +761,7 @@ pub async fn purge_video(db: &Db, id: &str) -> AppResult<()> {
     tx.commit().await?;
     // 先提交再删文件：反过来的话，事务万一失败，库里还留着行、文件却已经没了。
     remove_video_data_dir(&data_dir, id);
+    let _ = std::fs::remove_file(crate::storage::internal_cover_path(db, id));
     Ok(())
 }
 
@@ -647,6 +799,7 @@ pub async fn purge_trash(db: &Db) -> AppResult<u64> {
     tx.commit().await?;
     for (id, data_dir) in &doomed {
         remove_video_data_dir(data_dir, id);
+        let _ = std::fs::remove_file(crate::storage::internal_cover_path(db, id));
     }
     Ok(result.rows_affected())
 }
@@ -673,8 +826,12 @@ pub async fn purge_expired_trash(db: &Db) -> AppResult<u64> {
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    let internal_root = crate::storage::internal_derived_root(db);
     for (id, data_dir) in &doomed {
-        remove_video_data_dir(data_dir, id);
+        if std::path::Path::new(data_dir).starts_with(&internal_root) {
+            remove_video_data_dir(data_dir, id);
+        }
+        let _ = std::fs::remove_file(crate::storage::internal_cover_path(db, id));
     }
     Ok(result.rows_affected())
 }
@@ -688,13 +845,7 @@ pub async fn cmd_add_local_video(
     duration_ms: Option<i64>,
 ) -> AppResult<Video> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let override_root = sqlx::query_scalar::<_, String>(
-        "SELECT value FROM settings WHERE key='default_storage_root'",
-    )
-    .fetch_optional(&state.db.pool)
-    .await?
-    .filter(|value| !value.trim().is_empty())
-    .map(PathBuf::from);
+    let override_root = Some(crate::storage::resolve_derived_storage_root(&state.db).await?);
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let override_root = Some(
         _app.path()
@@ -853,7 +1004,11 @@ pub async fn cmd_delete_video(
     state: State<'_, AppState>,
     id: String,
 ) -> AppResult<()> {
+    use tauri::Manager;
     crate::pipeline::cancel_processing(&app, &id).await?;
+    if let Some(media) = app.try_state::<crate::media_server::MediaServer>() {
+        media.unregister(&id);
+    }
     delete_video(&state.db, &id).await
 }
 
@@ -868,7 +1023,11 @@ pub async fn cmd_purge_video(
     state: State<'_, AppState>,
     id: String,
 ) -> AppResult<()> {
+    use tauri::Manager;
     crate::pipeline::cancel_processing(&app, &id).await?;
+    if let Some(media) = app.try_state::<crate::media_server::MediaServer>() {
+        media.unregister(&id);
+    }
     purge_video(&state.db, &id).await
 }
 
@@ -882,7 +1041,23 @@ pub async fn cmd_reorder_videos(
 }
 
 #[tauri::command]
-pub async fn cmd_purge_trash(state: State<'_, AppState>) -> AppResult<u64> {
+pub async fn cmd_purge_trash(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<u64> {
+    use tauri::Manager;
+    if let Ok(ids) = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM videos WHERE deleted_at IS NOT NULL",
+    )
+    .fetch_all(&state.db.pool)
+    .await
+    {
+        if let Some(media) = app.try_state::<crate::media_server::MediaServer>() {
+            for id in ids {
+                media.unregister(&id);
+            }
+        }
+    }
     purge_trash(&state.db).await
 }
 
@@ -901,6 +1076,7 @@ pub async fn cmd_ensure_playable(
     state: State<'_, AppState>,
     video_id: String,
 ) -> AppResult<String> {
+    crate::source_access::ensure_bookmark_restored(&state.db, &video_id).await;
     let (file_path, data_dir) = live_video_paths(&state.db, &video_id).await?;
     let file_path = stabilize_mobile_video_file(&app, &state.db, &video_id, &file_path).await?;
     let path = crate::pipeline::playable::ensure_playable(
@@ -925,6 +1101,7 @@ pub async fn cmd_media_url(
     video_id: String,
 ) -> AppResult<String> {
     let started = std::time::Instant::now();
+    crate::source_access::ensure_bookmark_restored(&state.db, &video_id).await;
     let (file_path, data_dir) = live_video_paths(&state.db, &video_id).await?;
     let after_query = started.elapsed();
     let file_path = stabilize_mobile_video_file(&app, &state.db, &video_id, &file_path).await?;
@@ -933,6 +1110,16 @@ pub async fn cmd_media_url(
         std::path::Path::new(&data_dir),
     );
     media.register(&video_id, path.clone());
+    if !crate::storage::internal_cover_path(&state.db, &video_id).is_file() {
+        let bg_db = state.db.clone();
+        let bg_video_id = video_id.clone();
+        let bg_file_path = file_path.clone();
+        tauri::async_runtime::spawn(async move {
+            crate::source_access::clear_blocked_for_video(&bg_db, &bg_video_id, &bg_file_path)
+                .await;
+            let _ = video_cover_bytes(&bg_db, &bg_video_id).await;
+        });
+    }
     crate::dev_log::record(
         "media-url",
         &video_id,
@@ -954,21 +1141,68 @@ pub async fn cmd_media_url(
 pub async fn cmd_video_cover(
     state: State<'_, AppState>,
     video_id: String,
+    internal_only: Option<bool>,
 ) -> AppResult<tauri::ipc::Response> {
     Ok(tauri::ipc::Response::new(
-        video_cover_bytes(&state.db, &video_id).await?,
+        video_cover_bytes_with_mode(&state.db, &video_id, internal_only.unwrap_or(false)).await?,
     ))
 }
 
 /// 封面字节。回收站里的视频同样给得出——见 any_video_paths。
+/// 优先命中应用内部 `<app_data_dir>/covers/<video_id>.jpg`（零外部目录访问）；
+/// 若旧版已在 `data_dir/cover.jpg` 留有封面则迁入内部目录；
+/// 首次截帧前先经 `source_access` 探测权限，被拒则登记 `blocked_source_access` 防止重复弹窗。
 pub async fn video_cover_bytes(db: &Db, video_id: &str) -> AppResult<Vec<u8>> {
+    video_cover_bytes_with_mode(db, video_id, false).await
+}
+
+/// `internal_only = true` 供首页（`LibraryOverview`）调用：严格只读取应用内部目录已有的封面副本，
+/// 若旧课程尚未生成内部封面，直接返回空字节交由前端显示占位底色，绝不在首页触碰外部 `Downloads` 等受保护目录（§1.1, §3.2.2）。
+pub async fn video_cover_bytes_with_mode(
+    db: &Db,
+    video_id: &str,
+    internal_only: bool,
+) -> AppResult<Vec<u8>> {
+    let internal_cover = crate::storage::internal_cover_path(db, video_id);
+    if internal_cover.is_file() {
+        return Ok(tokio::fs::read(&internal_cover).await?);
+    }
     let (file_path, data_dir) = any_video_paths(db, video_id).await?;
-    let cover = crate::pipeline::slides::ensure_cover(
+    let internal_root = crate::storage::internal_derived_root(db);
+    let data_dir_path = std::path::Path::new(&data_dir);
+    if internal_only && !data_dir_path.starts_with(&internal_root) {
+        return Ok(Vec::new());
+    }
+    let legacy_cover = data_dir_path.join("cover.jpg");
+    if legacy_cover.is_file() {
+        let bytes = tokio::fs::read(&legacy_cover).await?;
+        if let Some(parent) = internal_cover.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&internal_cover, &bytes);
+        return Ok(bytes);
+    }
+    if internal_only {
+        return Ok(Vec::new());
+    }
+    crate::source_access::check_source_readable(db, video_id, std::path::Path::new(&file_path))
+        .await?;
+    match crate::pipeline::slides::ensure_cover_at(
         std::path::Path::new(&file_path),
-        std::path::Path::new(&data_dir),
+        &internal_cover,
+        crate::pipeline::slides::DEFAULT_COVER_MAX_EDGE,
     )
-    .await?;
-    Ok(tokio::fs::read(&cover).await?)
+    .await
+    {
+        Ok(cover) => Ok(tokio::fs::read(&cover).await?),
+        Err(err) => {
+            if crate::source_access::is_permission_denied_error(&err) {
+                crate::source_access::mark_blocked(db, video_id, &file_path, &err.to_string())
+                    .await;
+            }
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1040,9 +1274,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_list_says_whether_a_video_actually_has_a_transcript() {
-        // 界面靠这一列在「重新纠错」和「开始处理」之间选。自带字幕的视频在下载完当场
-        // 就打上了字幕标记，那时流水线还没跑——只看标记的话，菜单会对着一份不存在的
-        // 文稿提议纠错，而它恰恰是列表里唯一能触发「开始处理」的入口，视频就此卡死。
+        // 界面靠这一列判断能不能重新纠错。自带字幕的视频在下载完当场就打上了字幕标记，
+        // 那时流水线还没跑——只看标记的话，会对着一份不存在的文稿提议纠错。
         let dir = tempdir().unwrap();
         let db = Db::connect_and_migrate(&dir.path().join("t.db"))
             .await
@@ -1079,9 +1312,60 @@ mod tests {
 
         assert!(!list[0].has_transcript, "有字幕标记不等于有文稿");
         assert!(list[1].has_transcript);
+        assert_eq!(list[0].preprocessing.status, PreprocessingStatus::Pending);
+        assert_eq!(list[1].preprocessing.status, PreprocessingStatus::Partial);
+        assert_eq!(list[1].preprocessing.completed, 1);
+        assert_eq!(list[1].preprocessing.total, crate::jobs::STAGES.len() as i64);
         // 顺带守住展平：列表条目仍然带着视频本身的字段。
         assert_eq!(list[0].video.id, ids[0]);
         assert_eq!(list[0].video.subtitle_lang.as_deref(), Some("zh-Hans"));
+    }
+
+    #[tokio::test]
+    async fn video_list_aggregates_preprocessing_jobs_and_queue_state() {
+        let dir = tempdir().unwrap();
+        let db = Db::connect_and_migrate(&dir.path().join("preprocessing.db"))
+            .await
+            .unwrap();
+        let course = create_course(&db, "c".into(), dir.path().to_string_lossy().into())
+            .await
+            .unwrap();
+        let path = dir.path().join("01.mp4");
+        std::fs::write(&path, b"fake").unwrap();
+        let video = add_local_video(&db, &course.id, path, None).await.unwrap();
+        let job_list = crate::jobs::ensure_jobs(&db, &video.id).await.unwrap();
+        let crop = job_list.iter().find(|job| job.stage == "crop").unwrap();
+        crate::jobs::finish(&db, &crop.id).await.unwrap();
+        let chapters = job_list
+            .iter()
+            .find(|job| job.stage == "chapters")
+            .unwrap();
+        crate::jobs::fail(&db, &chapters.id, "bad chapters")
+            .await
+            .unwrap();
+
+        let item = list_videos_for_ui(&db, &course.id)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(item.preprocessing.status, PreprocessingStatus::Partial);
+        assert_eq!(item.preprocessing.completed, 1);
+        assert_eq!(item.preprocessing.failed, 1);
+        assert_eq!(item.preprocessing.stage.as_deref(), Some("chapters"));
+        assert_eq!(item.preprocessing.message.as_deref(), Some("bad chapters"));
+
+        sqlx::query(
+            "INSERT INTO processing_queue(video_id,position,enqueued_at) VALUES (?,1,1)",
+        )
+        .bind(&video.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let queued = list_videos_for_ui(&db, &course.id)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(queued.preprocessing.status, PreprocessingStatus::Queued);
     }
 
     /// 造一个已在回收站里、且派生目录里塞了东西的视频。
@@ -1265,7 +1549,7 @@ mod tests {
             .await
             .unwrap();
         let video_path = dir.path().join(
-            "%E9%81%93%E5%BE%B7%E6%B0%B4%E5%B9%B3%E9%AB%98%EF%BC%8C%E5%AF%BC%E8%87%B4%E5%AD%A6%E6%9C%AF%E9%80%A0%E5%81%87%E5%A4%9A%EF%BC%9F.f30080-6A1CC6C8-C5A4-4BC9-AFAC-3A402347A35E.mp4",
+            "%E7%AC%AC01%E8%AE%B2%20%E7%A4%BA%E4%BE%8B%E8%AF%BE%E7%A8%8B.f30080-6A1CC6C8-C5A4-4BC9-AFAC-3A402347A35E.mp4",
         );
         std::fs::write(&video_path, b"fake").unwrap();
 
@@ -1273,7 +1557,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(video.title, "道德水平高，导致学术造假多？.mp4");
+        assert_eq!(video.title, "第01讲 示例课程.mp4");
     }
 
     #[tokio::test]
@@ -1662,5 +1946,40 @@ mod tests {
         let removed = purge_expired_trash(&db).await.unwrap();
         assert_eq!(removed, 1);
         assert!(list_trashed(&db).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn purge_expired_trash_preserves_external_data_dir_and_internal_only_cover_skips_probe() {
+        let dir = tempdir().unwrap();
+        let (db, _course_id, video_id) = seed_video(&dir).await;
+        let external_dir = tempdir().unwrap();
+        let external_marker = external_dir.path().join("keep.txt");
+        std::fs::write(&external_marker, b"user-data").unwrap();
+        sqlx::query("UPDATE videos SET data_dir=? WHERE id=?")
+            .bind(external_dir.path().to_string_lossy().to_string())
+            .bind(&video_id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        // 首页 internal_only=true 模式下，未缓存封面的旧视频直接返回空字节，不触发外部媒体抽帧。
+        let cover = video_cover_bytes_with_mode(&db, &video_id, true)
+            .await
+            .unwrap();
+        assert!(cover.is_empty());
+
+        let old = Utc::now().timestamp_millis() - 31 * DAY_MS;
+        sqlx::query("UPDATE videos SET deleted_at=? WHERE id=?")
+            .bind(old)
+            .bind(&video_id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let removed = purge_expired_trash(&db).await.unwrap();
+        assert_eq!(removed, 1);
+        assert!(
+            external_marker.exists(),
+            "过期回收站自动清理不得删除内部派生根以外的外部目录"
+        );
     }
 }

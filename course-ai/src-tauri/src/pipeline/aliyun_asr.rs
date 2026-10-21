@@ -49,29 +49,38 @@ pub async fn run_aliyun(
     // 仅 paraformer-v2 / fun-asr 支持 language_hints；其它模型（如 qwen3-asr）自动识别。
     let language_hint = language.filter(|_| supports_language_hints(model));
 
-    let bytes = tokio::fs::read(audio).await?;
-    let data_uri = audio_data_uri(mime, &bytes);
     let client = reqwest::Client::new();
 
-    // ---- 1. 提交任务 ----
-    let resp = client
-        .post(SUBMIT_URL)
-        .bearer_auth(api_key)
-        .header("X-DashScope-Async", "enable")
-        .json(&build_submit_body(model, &data_uri, language_hint))
-        .send()
-        .await
-        .map_err(|error| AppError::Pipeline(format!("dashscope submit: {error}")))?;
-    let http = resp.status();
-    let payload: Value = resp
-        .json()
-        .await
-        .map_err(|error| AppError::Pipeline(format!("dashscope submit decode: {error}")))?;
-    let task_id = payload
-        .pointer("/output/task_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| dashscope_error("submit", &payload, http))?
-        .to_string();
+    // ---- 1. 提交任务（受全局上传缓冲配额串行化，提交完立即释放数百 MB 的字节与 Base64 缓冲） ----
+    let task_id = {
+        let _upload_permit = crate::scheduler::ResourceScheduler::global()
+            .acquire_upload_buffer()
+            .await;
+        let bytes = tokio::fs::read(audio).await?;
+        let data_uri = audio_data_uri(mime, &bytes);
+        drop(bytes);
+        let body = build_submit_body(model, &data_uri, language_hint);
+        drop(data_uri);
+        let resp = client
+            .post(SUBMIT_URL)
+            .bearer_auth(api_key)
+            .header("X-DashScope-Async", "enable")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| AppError::Pipeline(format!("dashscope submit: {error}")))?;
+        drop(body);
+        let http = resp.status();
+        let payload: Value = resp
+            .json()
+            .await
+            .map_err(|error| AppError::Pipeline(format!("dashscope submit decode: {error}")))?;
+        payload
+            .pointer("/output/task_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| dashscope_error("submit", &payload, http))?
+            .to_string()
+    };
 
     // ---- 2. 轮询任务 ----
     let task_url = format!("{TASK_URL_PREFIX}{task_id}");

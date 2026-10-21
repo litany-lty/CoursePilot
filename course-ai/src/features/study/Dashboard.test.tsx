@@ -276,7 +276,7 @@ describe("Dashboard", () => {
       expect(todayStat).toHaveTextContent("目标 60 分钟");
       expect(weekStat).toHaveTextContent("目标 7 小时 · 7%");
     });
-    expect(localStorage.getItem("course-ai-daily-goal-min")).toBe("60");
+    expect(localStorage.getItem("quick-learning-daily-goal-min")).toBe("60");
   });
 
   it("uses a two-row summary at phone width so the daily goal stays readable", async () => {

@@ -6,7 +6,7 @@ import { app, sync, secrets, dev, notify, settings, whisper, backup, tools } fro
 import { courses, videos, trash, subscriptions } from "./library";
 import { srs, stats, concepts } from "./study";
 import { assistant } from "./assistant";
-import { pipeline, transcripts, ai, slides, clips, exporting, danmaku, translation } from "./media";
+import { pipeline, transcripts, playbackMarks, ai, slides, clips, exporting, danmaku, translation } from "./media";
 
 export * from "./types";
 
@@ -28,6 +28,7 @@ export const ipc = {
   whisper,
   pipeline,
   transcripts,
+  playbackMarks,
   ai,
   slides,
   clips,

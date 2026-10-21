@@ -104,7 +104,7 @@ fn notify_imported(app: &tauri::AppHandle, title: &str, count: usize) {
     let _ = app
         .notification()
         .builder()
-        .title("CoursePilot")
+        .title("快学")
         .body(format!(
             "「{title}」更新了 {count} 个视频，已导入并开始处理"
         ))

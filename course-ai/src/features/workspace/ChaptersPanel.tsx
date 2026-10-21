@@ -13,7 +13,7 @@ import { useStaleArtifacts } from "@/lib/useStaleArtifacts";
 import { useAiGeneration } from "@/lib/useAiGeneration";
 
 // 折叠是全局 UI 偏好（与摘要面板一致）：存一个 localStorage 布尔即可。
-const COLLAPSE_KEY = "course-ai-chapters-collapsed";
+const COLLAPSE_KEY = "quick-learning-chapters-collapsed";
 
 function loadCollapsed(): boolean {
   try {

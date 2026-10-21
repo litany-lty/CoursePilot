@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { MATH_RE } from "@/lib/markdownToTiptap";
+import { captionVisualUnits, splitIntoCaptionClauses } from "@/lib/transcript";
 import type { CaptionMode } from "@/stores/captionPrefs";
 
 // KaTeX 较重，仅在字幕真含公式时按需加载，避免拖累播放器首屏。
@@ -97,6 +98,7 @@ export function CaptionOverlay({
   const boxRef = useRef(box);
   boxRef.current = box;
   const [stageHeight, setStageHeight] = useState(0);
+  const [stageWidth, setStageWidth] = useState(0);
   // 拖动/缩放期间置真：此时字幕跟手直改 top/left，不抬升、也不过渡，避免抽搐。
   const [dragging, setDragging] = useState(false);
 
@@ -108,7 +110,10 @@ export function CaptionOverlay({
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    const update = () => setStageHeight(el.clientHeight);
+    const update = () => {
+      setStageHeight(el.clientHeight);
+      setStageWidth(el.clientWidth || el.getBoundingClientRect().width || 0);
+    };
     update();
     // jsdom / 极旧 WebView 无 ResizeObserver：至少量一次，尺寸变化不再跟踪。
     if (typeof ResizeObserver === "undefined") return;
@@ -275,18 +280,28 @@ export function CaptionOverlay({
   }
 
   const showTranslation = mode !== "original" && !!translation?.trim();
-  const primary = showTranslation && mode === "translation" ? translation! : text;
-  // 字幕框负责可视区域；字号只在这个区域里受限自适应，给两行字幕留出安全余量，避免高框时把字顶到边上。
-  // 双语多出一行（译文按 0.82 倍字号算），字号相应收一点，别把译文挤出框。
+  const rawPrimary = showTranslation && mode === "translation" ? translation! : text;
+  const primary = splitIntoCaptionClauses(rawPrimary)[0] ?? rawPrimary;
+  const singleLineTranslation =
+    showTranslation && mode === "bilingual" && translation
+      ? (splitIntoCaptionClauses(translation, 28)[0] ?? translation)
+      : translation;
+  // 字幕框负责可视区域；字号既受框高限制，也按框宽单行自适应并封顶 22px（全屏不暴涨成 48px 巨字），杜绝三行折行与上下裁切。
   const safeLines = CAPTION_SAFE_LINES + (showTranslation && mode === "bilingual" ? 0.82 : 0);
+  const heightBasedFontSize =
+    (stageHeight * box.height * CAPTION_SAFE_HEIGHT_RATIO) / (safeLines * CAPTION_LINE_HEIGHT);
+  const visualUnits = Math.max(captionVisualUnits(primary), 14);
+  const widthBasedFontSize =
+    stageWidth > 0
+      ? Math.max(12, (stageWidth * box.width - 32) / visualUnits)
+      : heightBasedFontSize;
   const fontSize = clamp(
-    (stageHeight * box.height * CAPTION_SAFE_HEIGHT_RATIO) / (safeLines * CAPTION_LINE_HEIGHT),
+    Math.min(heightBasedFontSize, widthBasedFontSize),
     12,
-    120,
+    22,
   );
 
-  // 字幕上移量：字幕底边探入控制栏占位区（bottomInset）时抬起，
-  // 且不超过其顶边余量（避免顶出画面）。拖动/缩放期间不抬升——字幕直接跟手，松手后再归位。
+  // 允许用户将字幕放在画面最底部：仅当显式传入 bottomInset > 0 且未拖动时避让。
   const captionBottomPx = (box.top + box.height) * stageHeight;
   const safeBottomPx = stageHeight - bottomInset - CAPTION_BAR_GAP;
   const lift =
@@ -294,12 +309,21 @@ export function CaptionOverlay({
       ? clamp(captionBottomPx - safeBottomPx, 0, box.top * stageHeight)
       : 0;
 
+  const [adjusting, setAdjusting] = useState(false);
+
   // 段间空文本：组件保持挂载（stageHeight 不丢），仅不显示字幕框。
   if (!primary.trim()) return null;
 
   return (
     <div
-      className="group absolute touch-none select-none transition-transform duration-200"
+      data-caption-adjusting={adjusting || dragging ? "true" : undefined}
+      onFocusCapture={() => setAdjusting(true)}
+      onBlurCapture={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setAdjusting(false);
+        }
+      }}
+      className="group absolute z-20 touch-none select-none transition-transform duration-200"
       style={{
         left: `${box.left * 100}%`,
         top: `${box.top * 100}%`,
@@ -321,19 +345,37 @@ export function CaptionOverlay({
         })}
         aria-describedby={`${captionTextId} ${keyboardHintId}`}
         aria-keyshortcuts="ArrowUp ArrowDown ArrowLeft ArrowRight Shift+ArrowUp Shift+ArrowDown Shift+ArrowLeft Shift+ArrowRight Home"
-        onPointerDown={startMove}
-        onKeyDown={handleMoveKeyDown}
-        className="flex h-full w-full cursor-move items-center justify-center overflow-hidden rounded border-0 bg-transparent px-3 text-center leading-snug text-white shadow-[var(--shadow-pop)] ring-1 ring-transparent [text-shadow:0_1px_2px_rgba(0,0,0,0.9)] group-hover:ring-white/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)]"
+        onPointerDown={(event) => {
+          setAdjusting(true);
+          startMove(event);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            setAdjusting(false);
+            (event.currentTarget as HTMLButtonElement).blur();
+            return;
+          }
+          handleMoveKeyDown(event);
+        }}
+        className="flex h-full w-full cursor-move items-end justify-center rounded border-0 bg-transparent px-2 pb-1 text-center leading-snug text-white shadow-[var(--shadow-pop)] ring-1 ring-transparent [text-shadow:0_1px_2px_rgba(0,0,0,0.9)] group-hover:ring-white/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)]"
         style={{ fontSize }}
       >
-        <span id={captionTextId} className="flex flex-col items-center">
-          <span>
+        <span
+          id={captionTextId}
+          className="flex max-w-full flex-col items-center rounded-lg bg-[rgb(14_16_18/0.68)] px-3.5 py-1 backdrop-blur-md backdrop-saturate-150 [box-shadow:inset_0_0.5px_0_rgb(255_255_255/0.14),0_4px_12px_rgb(0_0_0/0.35)]"
+        >
+          <span className="max-w-full truncate whitespace-nowrap">
             <CaptionText text={primary} />
           </span>
           {showTranslation && mode === "bilingual" && (
             // 双语：原文在上，译文在下、略小略淡。
-            <span data-caption-translation="" className="mt-0.5 text-[0.82em] opacity-90">
-              {translation}
+            <span
+              data-caption-translation=""
+              className="mt-0.5 max-w-full truncate whitespace-nowrap text-[0.82em] opacity-90"
+            >
+              {singleLineTranslation}
             </span>
           )}
         </span>
@@ -342,6 +384,7 @@ export function CaptionOverlay({
         <button
           key={corner}
           type="button"
+          tabIndex={adjusting || dragging ? 0 : -1}
           aria-label={t("videoPlayer.captionResizeLabel", {
             corner: t(CORNER_LABEL_KEY[corner]),
             width: Math.round(box.width * 100),
@@ -349,8 +392,20 @@ export function CaptionOverlay({
           })}
           aria-describedby={keyboardHintId}
           aria-keyshortcuts="ArrowUp ArrowDown ArrowLeft ArrowRight Shift+ArrowUp Shift+ArrowDown Shift+ArrowLeft Shift+ArrowRight Home"
-          onPointerDown={startResize(corner)}
-          onKeyDown={(event) => handleResizeKeyDown(event, corner)}
+          onPointerDown={(event) => {
+            setAdjusting(true);
+            startResize(corner)(event);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              setAdjusting(false);
+              (event.currentTarget as HTMLButtonElement).blur();
+              return;
+            }
+            handleResizeKeyDown(event, corner);
+          }}
           className={`absolute h-3.5 w-3.5 rounded-full border border-white/80 bg-[var(--video-accent)] p-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] ${CORNER_CLASS[corner]}`}
         />
       ))}

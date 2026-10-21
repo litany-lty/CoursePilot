@@ -5,6 +5,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ReviewSession } from "./ReviewSession";
+import { useReviewSession } from "@/stores/reviewSession";
 
 const { due, review } = vi.hoisted(() => ({ due: vi.fn(), review: vi.fn() }));
 vi.mock("@/lib/ipc", () => ({ ipc: { srs: { due, review } } }));
@@ -45,11 +46,15 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function renderSession(onJump = vi.fn(), onClose = vi.fn()) {
+function renderSession(
+  onJump = vi.fn(),
+  onClose = vi.fn(),
+  initial?: Parameters<typeof ReviewSession>[0]["initial"],
+) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={qc}>
-      <ReviewSession onClose={onClose} onJump={onJump} />
+      <ReviewSession onClose={onClose} onJump={onJump} initial={initial} />
     </QueryClientProvider>,
   );
   return { onJump, onClose };
@@ -59,6 +64,56 @@ describe("ReviewSession", () => {
   beforeEach(() => {
     due.mockReset().mockResolvedValue(cards);
     review.mockReset().mockResolvedValue(undefined);
+    useReviewSession.getState().clear();
+  });
+
+  it("restores a paused session from the same card without refetching the deck", async () => {
+    renderSession(vi.fn(), vi.fn(), {
+      cards: cards as never,
+      index: 1,
+      revealed: true,
+      selectedOptions: [],
+    });
+
+    expect(screen.getByText("问题二")).toBeInTheDocument();
+    expect(screen.getByText("2 / 2")).toBeInTheDocument();
+    expect(due).not.toHaveBeenCalled();
+    // 已揭示的卡直接显示评分按钮。
+    expect(screen.getByRole("button", { name: /良好/ })).toBeInTheDocument();
+  });
+
+  it("keeps the current card and reveal state when jumping to the source", async () => {
+    const { onJump } = renderSession();
+    expect(await screen.findByText("问题一")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /选项 A/ }));
+    fireEvent.click(screen.getByRole("button", { name: /提交答案/ }));
+    fireEvent.click(screen.getByRole("button", { name: /回看出处|查看出处|复习来源/ }));
+
+    expect(onJump).toHaveBeenCalledWith(cards[0]);
+    const paused = useReviewSession.getState().paused;
+    expect(paused).toMatchObject({ index: 0, revealed: true });
+    expect(paused?.cards).toHaveLength(2);
+  });
+
+  it("clears the paused session when the user explicitly exits", async () => {
+    useReviewSession.getState().pause({
+      cards: cards as never,
+      index: 1,
+      revealed: true,
+      selectedOptions: [],
+    });
+    const { onClose } = renderSession(vi.fn(), vi.fn(), {
+      cards: cards as never,
+      index: 1,
+      revealed: true,
+      selectedOptions: [],
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "退出复习" }));
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(useReviewSession.getState().paused).toBeNull();
   });
 
   it("reveals the answer, grades, and advances through the deck", async () => {

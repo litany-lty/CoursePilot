@@ -10,7 +10,9 @@ pub mod llm;
 pub mod media_server;
 pub mod mobile_files;
 pub mod pipeline;
+pub mod scheduler;
 pub mod sidecar;
+pub mod source_access;
 pub mod storage;
 pub mod sync;
 mod usage_log;
@@ -29,8 +31,8 @@ use crate::commands::concepts::{
     cmd_generate_course_knowledge, cmd_get_course_knowledge, cmd_list_course_concepts,
 };
 use crate::commands::courses::{
-    cmd_create_course, cmd_delete_course, cmd_list_courses, cmd_relink_course_root,
-    cmd_rename_course, AppState,
+    cmd_course_overview, cmd_create_course, cmd_delete_course, cmd_list_courses,
+    cmd_relink_course_root, cmd_rename_course, AppState,
 };
 use crate::commands::danmaku::{cmd_get_comments, cmd_get_danmaku};
 use crate::commands::export::{
@@ -72,7 +74,10 @@ use crate::commands::tools::{
     cmd_has_bilibili_cookies, cmd_import_bilibili, cmd_ocr_region, cmd_probe_bilibili,
     cmd_probe_playlist, cmd_set_bilibili_cookies,
 };
-use crate::commands::transcripts::{cmd_list_transcripts, cmd_update_transcript};
+use crate::commands::playback_marks::{cmd_list_playback_marks, cmd_mark_playback};
+use crate::commands::transcripts::{
+    cmd_list_transcripts, cmd_optimize_transcript_sentences, cmd_update_transcript,
+};
 use crate::commands::videos::{
     cmd_add_local_batch, cmd_add_local_video, cmd_cancel_crop_detect, cmd_delete_video,
     cmd_ensure_crop, cmd_ensure_playable, cmd_list_trash, cmd_list_videos, cmd_media_url,
@@ -81,12 +86,14 @@ use crate::commands::videos::{
 };
 use crate::commands::whisper::{cmd_download_whisper_model, cmd_list_whisper_models};
 use crate::db::Db;
-use crate::dev_log::{cmd_clear_dev_logs, cmd_get_dev_logs};
+use crate::dev_log::{cmd_clear_dev_logs, cmd_get_dev_log_detail, cmd_get_dev_logs};
 use crate::jobs::cmd_list_jobs;
 use crate::pipeline::{
-    cmd_cancel_processing, cmd_dismiss_processing_video, cmd_list_processing_videos,
-    cmd_process_video, cmd_recorrect_transcript, ProcessingTasks,
+    cmd_cancel_all_processing, cmd_cancel_processing, cmd_dismiss_processing_video,
+    cmd_list_processing_videos, cmd_pause_all_processing, cmd_pause_processing, cmd_process_video,
+    cmd_process_videos, cmd_recorrect_transcript, cmd_rerun_stage, ProcessingTasks,
 };
+use crate::pipeline::transcript_review::{cmd_get_transcript_review, cmd_review_transcript};
 use crate::usage_log::{cmd_clear_llm_usage, cmd_llm_usage};
 use tauri::Manager;
 
@@ -104,6 +111,8 @@ pub fn run() {
             tauri::async_runtime::block_on(async move {
                 let data_dir = handle.path().app_data_dir().expect("app_data_dir");
                 std::fs::create_dir_all(&data_dir).expect("create app data dir");
+                let _ = std::fs::create_dir_all(data_dir.join("videos"));
+                let _ = std::fs::create_dir_all(data_dir.join("covers"));
                 let db_path = data_dir.join("courseai.db");
                 match crate::backup::apply_pending_restore(&data_dir, &db_path).await {
                     Ok(true) => tracing::info!("applied pending database restore before opening SQLite"),
@@ -118,20 +127,88 @@ pub fn run() {
                 let db = Db::connect_and_migrate(&db_path)
                     .await
                     .expect("db init");
-                if database_existed {
-                    match crate::backup::create_startup_snapshot(&db, &data_dir).await {
-                        Ok(path) => tracing::info!(path = %path.display(), "created startup database snapshot"),
-                        Err(error) => {
-                            tracing::warn!("create startup database snapshot failed: {error}")
-                        }
-                    }
-                }
                 if let Err(error) = crate::sync::identity::ensure_sync_identity(&db).await {
                     tracing::warn!("initialize sync identity failed: {error}");
                 }
                 let app_state = AppState::new(db.clone());
                 let sync_transition = app_state.sync_transition.clone();
                 handle.manage(app_state);
+                handle.manage(ProcessingTasks::default());
+                let media = crate::media_server::start()
+                    .await
+                    .expect("media server start");
+                handle.manage(media);
+
+                // 启动维护任务延后到窗口与 MediaServer 就绪后异步执行，避免阻塞首屏与起播（P02）。
+                let maintenance_handle = handle.clone();
+                let maintenance_db = db.clone();
+                let maintenance_data_dir = data_dir.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) =
+                        crate::pipeline::recover_interrupted_processing(&maintenance_db).await
+                    {
+                        tracing::warn!("recover interrupted processing failed: {error}");
+                    }
+                    match crate::pipeline::ai::migrate_context_fingerprints(&maintenance_db).await {
+                        Ok(0) => {}
+                        Ok(rewritten) => tracing::info!(rewritten, "已按新讲稿口径改写产物指纹"),
+                        Err(error) => {
+                            tracing::warn!("migrate context fingerprints failed: {error}")
+                        }
+                    }
+                    match crate::commands::transcripts::backfill_unsplit_transcripts(
+                        &maintenance_db,
+                    )
+                    .await
+                    {
+                        Ok(0) => {}
+                        Ok(updated) => tracing::info!(updated, "已自动将历史视频长段文稿切分为一句一行"),
+                        Err(error) => {
+                            tracing::warn!("backfill unsplit transcripts failed: {error}")
+                        }
+                    }
+                    match crate::commands::playback_marks::backfill_missing_playback_marks(
+                        &maintenance_db,
+                    )
+                    .await
+                    {
+                        Ok(0) => {}
+                        Ok(updated) => tracing::info!(updated, "已自动补齐历史视频的无用与重点播放标记"),
+                        Err(error) => {
+                            tracing::warn!("backfill playback marks failed: {error}")
+                        }
+                    }
+                    if let Err(error) =
+                        crate::commands::videos::purge_expired_trash(&maintenance_db).await
+                    {
+                        tracing::warn!("purge expired trash failed: {error}");
+                    }
+                    if let Err(error) =
+                        crate::pipeline::resume_persisted_queue(&maintenance_handle).await
+                    {
+                        tracing::warn!("resume persisted processing queue failed: {error}");
+                    }
+                    crate::commands::subscriptions::spawn_scheduler(maintenance_handle.clone());
+                    // 完整库快照（VACUUM INTO）额外延后到空闲期执行，避免刚启动就与首屏/恢复队列争抢写锁。
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    if database_existed {
+                        match crate::backup::create_startup_snapshot(
+                            &maintenance_db,
+                            &maintenance_data_dir,
+                        )
+                        .await
+                        {
+                            Ok(path) => tracing::info!(
+                                path = %path.display(),
+                                "created deferred startup database snapshot"
+                            ),
+                            Err(error) => {
+                                tracing::warn!("create startup database snapshot failed: {error}")
+                            }
+                        }
+                    }
+                });
+
                 let probe_handle = handle.clone();
                 let probe_db = db.clone();
                 tauri::async_runtime::spawn(async move {
@@ -147,27 +224,6 @@ pub fn run() {
                         tracing::warn!("resume CloudKit transport probe failed: {error}");
                     }
                 });
-                if let Err(error) = crate::pipeline::recover_interrupted_processing(&db).await {
-                    tracing::warn!("recover interrupted processing failed: {error}");
-                }
-                // 讲稿口径变更后改写仍然对得上的产物指纹，避免用户一开视频就看到
-                // 五个产物全标「已过期」（内容其实没问题）。只跑一次，见函数注释。
-                match crate::pipeline::ai::migrate_context_fingerprints(&db).await {
-                    Ok(0) => {}
-                    Ok(rewritten) => tracing::info!(rewritten, "已按新讲稿口径改写产物指纹"),
-                    Err(error) => tracing::warn!("migrate context fingerprints failed: {error}"),
-                }
-                // 启动时清理过期回收站（超过保留期的视频永久删除）。
-                if let Err(error) = crate::commands::videos::purge_expired_trash(&db).await {
-                    tracing::warn!("purge expired trash failed: {error}");
-                }
-                handle.manage(ProcessingTasks::default());
-                // 订阅的合集 / 播放列表：后台定时检查新视频并自动导入。
-                crate::commands::subscriptions::spawn_scheduler(handle.clone());
-                let media = crate::media_server::start()
-                    .await
-                    .expect("media server start");
-                handle.manage(media);
             });
             Ok(())
         })
@@ -175,6 +231,7 @@ pub fn run() {
             cmd_exit_app,
             cmd_create_course,
             cmd_list_courses,
+            cmd_course_overview,
             cmd_delete_course,
             cmd_rename_course,
             cmd_relink_course_root,
@@ -199,6 +256,7 @@ pub fn run() {
             cmd_set_secret,
             cmd_has_secret,
             cmd_get_dev_logs,
+            cmd_get_dev_log_detail,
             cmd_clear_dev_logs,
             cmd_llm_usage,
             cmd_clear_llm_usage,
@@ -206,11 +264,21 @@ pub fn run() {
             cmd_download_whisper_model,
             cmd_list_jobs,
             cmd_process_video,
+            cmd_process_videos,
             cmd_cancel_processing,
+            cmd_cancel_all_processing,
+            cmd_pause_processing,
+            cmd_pause_all_processing,
+            cmd_rerun_stage,
             cmd_dismiss_processing_video,
             cmd_list_processing_videos,
             cmd_recorrect_transcript,
+            cmd_review_transcript,
+            cmd_get_transcript_review,
             cmd_list_transcripts,
+            cmd_optimize_transcript_sentences,
+            cmd_list_playback_marks,
+            cmd_mark_playback,
             cmd_update_transcript,
             cmd_add_clip,
             cmd_list_clips,

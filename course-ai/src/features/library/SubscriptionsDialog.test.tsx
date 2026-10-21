@@ -68,4 +68,12 @@ describe("SubscriptionsDialog", () => {
     renderDialog();
     expect(await screen.findByText(/还没有订阅/)).toBeInTheDocument();
   });
+
+  it("provides explicit close buttons without relying on Escape (D09)", async () => {
+    const { onClose } = renderDialog();
+    const closeBtns = await screen.findAllByRole("button", { name: "关闭" });
+    expect(closeBtns.length).toBeGreaterThanOrEqual(1);
+    fireEvent.click(closeBtns[0]);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

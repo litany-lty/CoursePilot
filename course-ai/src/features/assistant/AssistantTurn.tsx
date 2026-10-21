@@ -69,10 +69,10 @@ export function AssistantEmptyState({
   return (
     <div className="flex min-h-full flex-col justify-center gap-5 px-1">
       <div>
-        {/* 品牌小砖：给空态一个视觉锚点，不然问候语浮在白底上没有落点。 */}
+        {/* 品牌小砖：使用梅子墨（--ai-weak / --ai-text）专有语义色，与主操作青瓷绿解耦（v2 §5.5 #4）。 */}
         <div
           aria-hidden="true"
-          className="ca-fill-brand mb-3 grid h-9 w-9 place-items-center rounded-[10px] text-[var(--on-accent)] shadow-[var(--shadow-raise)]"
+          className="mb-3 grid h-9 w-9 place-items-center rounded-[10px] bg-[var(--ai-weak)] text-[var(--ai-text)] shadow-[var(--shadow-raise)] ring-1 ring-inset ring-[var(--border-faint)]"
         >
           <Sparkles className="h-[18px] w-[18px]" />
         </div>
@@ -124,6 +124,7 @@ export function AssistantTurn({
   onExecutionStart,
   onExecutionEnd,
   onApplied,
+  turnScopeLabel,
 }: {
   turn: Turn;
   isLast: boolean;
@@ -144,14 +145,20 @@ export function AssistantTurn({
   onExecutionStart: (turnId: string, actions: AssistantAction[]) => boolean;
   onExecutionEnd: () => void;
   onApplied?: (action: AssistantAction) => void;
+  turnScopeLabel?: string;
 }) {
   const { t } = useTranslation();
 
   return (
     <div className="space-y-2">
       {/* 自己说的话靠右、带底色；助手的靠左。一眼能分清谁说的，
-          比让两边都是同一坨灰字强得多。 */}
-      <div className="flex justify-end">
+          比让两边都是同一坨灰字强得多。历史消息保留发送时的来源标签（D05）。 */}
+      <div className="flex flex-col items-end gap-1">
+        {turnScopeLabel && (
+          <span className="max-w-[85%] truncate rounded-full bg-[var(--ai-weak)] px-2 py-0.5 ca-t-2xs font-medium text-[var(--ai-text)]">
+            {t("assistant.turnScopeSource", { scope: turnScopeLabel })}
+          </span>
+        )}
         <p
           data-testid="user-bubble"
           className="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-br-sm bg-[var(--accent-weak-2)] px-3 py-1.5 text-sm text-[var(--accent-text)]"

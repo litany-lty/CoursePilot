@@ -1,72 +1,129 @@
 import { useTranslation } from "react-i18next";
 import { changeLanguage } from "@/i18n";
-import { ACCENTS, useTheme, type ThemePref } from "@/stores/theme";
+import { useTheme, type ThemePref } from "@/stores/theme";
 import { Select, Group, Row, StackRow } from "@/features/settings/primitives";
 
-/** 外观：主题、强调色与界面语言。 */
+/** 外观：主题（浅色 / 深色 / 跟随系统）与界面语言。v2「静场」采用固定语义色板，不再提供强调色取色器。 */
 const THEME_OPTIONS: { key: ThemePref; i18nKey: string }[] = [
   { key: "light", i18nKey: "settings.theme.light" },
   { key: "dark", i18nKey: "settings.theme.dark" },
   { key: "auto", i18nKey: "settings.theme.auto" },
 ];
 
-/** 外观主题的小缩略图（仿一个迷你窗口）。auto 用左浅右深的斜分。 */
-function ThemeMock({ pref }: { pref: ThemePref }) {
-  const light = { bg: "#e9eaf0", bar: "#f7f8fa", win: "#ffffff", line: "#d7dae2" };
-  const dark = { bg: "#1b1e25", bar: "#23262e", win: "#2c2f38", line: "#3a3e48" };
-  if (pref === "auto") {
-    return (
-      <span className="relative block h-full w-full overflow-hidden">
-        <span className="absolute inset-0" style={{ background: light.bg }} />
+type PalettePreview = {
+  bg: string;
+  side: string;
+  panel: string;
+  line: string;
+  primary: string;
+  active: string;
+  coverA: string;
+  coverB: string;
+};
+
+const LIGHT_PREVIEW: PalettePreview = {
+  bg: "#f8f7f4",
+  side: "#f2efe9",
+  panel: "#ffffff",
+  line: "#e8e4dc",
+  primary: "#1f3a3d",
+  active: "#e6efea",
+  coverA: "#344b48",
+  coverB: "#5c4b61",
+};
+
+const DARK_PREVIEW: PalettePreview = {
+  bg: "#121311",
+  side: "#181a17",
+  panel: "#1a1c19",
+  line: "#282b27",
+  primary: "#d8e6e2",
+  active: "#233834",
+  coverA: "#344b48",
+  coverB: "#806b4a",
+};
+
+function MiniWindow({ c }: { c: PalettePreview }) {
+  return (
+    <span className="relative block h-full w-full overflow-hidden" style={{ background: c.bg }}>
+      {/* 左侧雾面导航栏 */}
+      <span
+        className="absolute bottom-1.5 left-1.5 top-1.5 w-5 rounded-[5px]"
+        style={{ background: c.side, boxShadow: `inset 0 0 0 0.5px ${c.line}` }}
+      >
         <span
-          className="absolute inset-0"
-          style={{ clipPath: "polygon(100% 0, 0 100%, 100% 100%)", background: dark.bg }}
+          className="absolute left-1 right-1 top-1.5 h-1.5 rounded-[2px]"
+          style={{ background: c.active }}
         />
         <span
-          className="absolute left-1.5 top-1.5 h-1.5 w-7 rounded-full"
-          style={{ background: "var(--accent, #2f6cea)" }}
+          className="absolute left-1 top-4 h-1 w-2.5 rounded-full opacity-50"
+          style={{ background: c.primary }}
         />
       </span>
-    );
-  }
-  const c = pref === "dark" ? dark : light;
-  return (
-    <span className="relative block h-full w-full" style={{ background: c.bg }}>
-      <span className="absolute left-1.5 top-1.5 h-1.5 w-7 rounded-full" style={{ background: "var(--accent, #2f6cea)" }} />
+      {/* 右侧主阅读区 + 课程封面缩略 */}
       <span
-        className="absolute bottom-1.5 left-1.5 right-1.5 top-4 rounded-[3px]"
-        style={{ background: c.win, boxShadow: `inset 0 0 0 1px ${c.line}` }}
-      />
+        className="absolute bottom-1.5 left-7 right-1.5 top-1.5 rounded-[5px]"
+        style={{ background: c.panel, boxShadow: `inset 0 0 0 0.5px ${c.line}` }}
+      >
+        <span
+          className="absolute left-1.5 top-1.5 h-1.5 w-6 rounded-full"
+          style={{ background: c.primary }}
+        />
+        <span
+          className="absolute left-1.5 top-4 h-5 w-5 rounded-[3px]"
+          style={{ background: c.coverA }}
+        />
+        <span
+          className="absolute left-8 top-4 h-5 w-5 rounded-[3px]"
+          style={{ background: c.coverB }}
+        />
+      </span>
     </span>
   );
 }
 
+/** 外观主题的真实布局缩略预览（左雾面导航 + 右阅读面与专辑封面）。auto 用左浅右深斜分。 */
+function ThemeMock({ pref }: { pref: ThemePref }) {
+  if (pref === "auto") {
+    return (
+      <span className="relative block h-full w-full overflow-hidden">
+        <span className="absolute inset-0">
+          <MiniWindow c={LIGHT_PREVIEW} />
+        </span>
+        <span
+          className="absolute inset-0"
+          style={{ clipPath: "polygon(100% 0, 18% 100%, 100% 100%)" }}
+        >
+          <MiniWindow c={DARK_PREVIEW} />
+        </span>
+      </span>
+    );
+  }
+  return <MiniWindow c={pref === "dark" ? DARK_PREVIEW : LIGHT_PREVIEW} />;
+}
 
 export function AppearanceSection() {
   const { t, i18n } = useTranslation();
   const themePref = useTheme((s) => s.pref);
   const setThemePref = useTheme((s) => s.setPref);
-  const accent = useTheme((s) => s.accent);
-  const customAccent = useTheme((s) => s.customAccent);
-  const setAccent = useTheme((s) => s.setAccent);
-  const setCustomAccent = useTheme((s) => s.setCustomAccent);
 
   return (
     <>
       <Group header={t("settings.appearance.themeGroup")}>
         <StackRow>
-          <div className="flex gap-6">
+          <div className="flex flex-wrap gap-5">
             {THEME_OPTIONS.map((opt) => {
               const active = themePref === opt.key;
               return (
                 <button
                   key={opt.key}
+                  type="button"
                   onClick={() => setThemePref(opt.key)}
                   className="flex flex-col items-center gap-2"
                   aria-pressed={active}
                 >
                   <span
-                    className={`block h-14 w-20 overflow-hidden rounded-lg ring-2 transition ${
+                    className={`block h-16 w-24 overflow-hidden rounded-xl ring-2 transition ${
                       active
                         ? "ring-[var(--accent)]"
                         : "ring-[var(--border-subtle)] hover:ring-[var(--text-faint)]"
@@ -83,61 +140,6 @@ export function AppearanceSection() {
                   >
                     {t(opt.i18nKey)}
                   </span>
-                </button>
-              );
-            })}
-          </div>
-        </StackRow>
-      </Group>
-
-      <Group
-        header={t("settings.appearance.accentColor")}
-      >
-        <StackRow>
-          <div className="flex flex-wrap items-center gap-3">
-            {ACCENTS.map((option) => {
-              const selected = accent === option.key;
-              if (option.key === "custom") {
-                return (
-                  <label
-                    key={option.key}
-                    title={t(option.i18nKey)}
-                    className={`ca-touch-44 relative grid h-7 w-7 cursor-pointer place-items-center rounded-full ring-2 ring-offset-2 ring-offset-[var(--surface-card)] transition ${
-                      selected ? "ring-[var(--text-muted)]" : "ring-transparent"
-                    }`}
-                  >
-                    <input
-                      aria-label={t("settings.appearance.customAccent")}
-                      type="color"
-                      value={customAccent}
-                      onChange={(event) => setCustomAccent(event.target.value)}
-                      className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
-                    />
-                    <span
-                      className="h-5 w-5 rounded-full"
-                      style={{
-                        background:
-                          "conic-gradient(from 210deg, #f25555, #f2a13d, #f2d83d, #5cc46b, #3d8bf2, #a05cf2, #f25590, #f25555)",
-                      }}
-                    />
-                  </label>
-                );
-              }
-              return (
-                <button
-                  key={option.key}
-                  onClick={() => setAccent(option.key)}
-                  title={t(option.i18nKey)}
-                  aria-label={t(option.i18nKey)}
-                  aria-pressed={selected}
-                  className={`ca-touch-44 grid h-7 w-7 place-items-center rounded-full ring-2 ring-offset-2 ring-offset-[var(--surface-card)] transition ${
-                    selected ? "ring-[var(--text-muted)]" : "ring-transparent"
-                  }`}
-                >
-                  <span
-                    className="h-5 w-5 rounded-full"
-                    style={{ background: option.accent }}
-                  />
                 </button>
               );
             })}

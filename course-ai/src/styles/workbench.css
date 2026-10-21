@@ -46,12 +46,33 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg-panel);
+  /* 切勿在 .ca-player-col 上声明 backdrop-filter / transform / filter：
+     任何此类属性都会建立新的 containing block，把视频全屏时的 fixed inset-0 困在左列内。
+     底色保持透明，由顶栏（工具玻璃）与舞台各自承担单层表面（v3 §5.1）。 */
+  background: transparent;
   overflow: hidden;
 }
 
 .ca-wb-head {
-  padding: 18px 24px 0;
+  padding: 14px 24px 12px;
+  border-bottom: 1px solid var(--border-faint);
+  background: color-mix(in srgb, var(--bg-app) 88%, transparent);
+  backdrop-filter: var(--glass-blur-panel);
+  -webkit-backdrop-filter: var(--glass-blur-panel);
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-app-region: drag;
+}
+
+.ca-wb-head button,
+.ca-wb-head a,
+.ca-wb-head input,
+.ca-wb-head [role="button"] {
+  -webkit-app-region: no-drag;
+}
+
+.ca-app[data-shell="sidebar"][data-sidebar="collapsed"] .ca-wb-head {
+  padding-left: 28px;
 }
 
 .wb-title-row {
@@ -63,19 +84,21 @@
 .wb-title {
   min-width: 0;
   color: var(--text-1);
-  /* 与 ViewHeader 大标题同一套字阶语言：600 字重 + 负字距。 */
+  /* 与 ViewHeader 大标题同一套字阶语言：600 字重 + 负字距，最多两行完整展示。 */
   font-size: var(--fs-xl);
   font-weight: 600;
-  letter-spacing: -0.02em;
+  line-height: 1.32;
+  letter-spacing: -0.022em;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
-/* 视频舞台全出血到播放器列边缘；交互控件在自身容器内单独避让系统安全区。 */
+/* 视频舞台全出血到播放器列边缘；常态下按视频实际比例占位，不拉出上下大块空信箱区（v3 D02 / §6.3）。 */
 .ca-stage-wrap {
   position: relative;
-  flex: 1;
+  flex: 0 0 auto;
   min-height: 0;
   padding: 0;
   display: flex;
@@ -92,9 +115,28 @@
   width: 44px;
   height: 44px;
   border-radius: 999px;
-  background: rgb(0 0 0 / 0.45);
+  background: rgb(20 20 19 / 0.52);
   color: #fff;
-  backdrop-filter: blur(4px);
+  backdrop-filter: blur(8px);
+}
+
+/* 手机工作台：复习会话临时离开后，返回复习的常驻入口（在返回键下方）。 */
+.ca-review-fab {
+  position: absolute;
+  z-index: 5;
+  left: max(16px, env(safe-area-inset-left, 0px));
+  top: 64px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: rgb(20 20 19 / 0.62);
+  color: #fff;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  backdrop-filter: blur(8px);
 }
 
 .ca-stage {
@@ -104,9 +146,6 @@
   border-radius: 0;
   position: relative;
   overflow: hidden;
-  /* 纵向（column）而非默认 row：让 .ca-stage > * 的 flex: 1 作用到高度方向，
-     视频容器才能真正撑满舞台高度——否则 absolute bottom-0 的控制栏会超出
-     舞台底边、被 overflow:hidden 裁掉（全屏 fixed 不受影响，所以只有非全屏看不见）。 */
   display: flex;
   flex-direction: column;
 }
@@ -117,11 +156,84 @@
   min-height: 0;
 }
 
+/* 播放器底栏外层：非全屏常态为全宽无界砚台底座（零外边距，消除黑底套圆角灰盒的割裂感）；
+   全屏/沉浸态切换为底部悬浮毛玻璃胶囊。 */
+.ca-player-hud-wrap {
+  padding: 0;
+}
+
+[data-video-fullscreen] .ca-player-hud-wrap {
+  padding-top: 22px;
+  padding-right: max(14px, env(safe-area-inset-right, 0px));
+  padding-bottom: max(12px, env(safe-area-inset-bottom, 0px));
+  padding-left: max(14px, env(safe-area-inset-left, 0px));
+  background: linear-gradient(
+    to top,
+    rgb(10 10 9 / 0.46) 0%,
+    rgb(10 10 9 / 0.16) 58%,
+    transparent 100%
+  );
+}
+
+/* 快学无界砚台控制舱（Inkstone Deck）：
+   固定暗色材质与天青高亮令牌，在浅色/深色主题下都保持沉静温润。 */
+.ca-player-hud,
+.ca-player-mobile-menu {
+  color-scheme: dark;
+  --text-strong: rgb(246 244 238 / 0.96);
+  --text-normal: rgb(246 244 238 / 0.86);
+  --text-muted: rgb(246 244 238 / 0.62);
+  --text-faint: rgb(246 244 238 / 0.38);
+  --surface-panel: rgb(24 25 23 / 0.94);
+  --surface-card: rgb(246 244 238 / 0.08);
+  --surface-card-hover: rgb(246 244 238 / 0.14);
+  --surface-card-active: rgb(142 197 185 / 0.22);
+  --border-subtle: rgb(246 244 238 / 0.14);
+  --border-strong: rgb(246 244 238 / 0.42);
+  --video-accent: #8ec5b9;
+  --shadow-pop:
+    inset 0 1px 0 rgb(255 255 255 / 0.12),
+    0 14px 36px -6px rgb(0 0 0 / 0.62),
+    0 4px 12px rgb(0 0 0 / 0.38);
+}
+
+.ca-player-hud {
+  margin: 0 auto;
+  width: 100%;
+  max-width: none;
+  border-radius: 0;
+  padding: 6px 14px 9px;
+  background: linear-gradient(
+    180deg,
+    rgb(30 33 31 / 0.96) 0%,
+    rgb(18 20 18 / 0.99) 100%
+  );
+  border-top: 1px solid rgb(255 255 255 / 0.12);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.08);
+  color: var(--text-normal);
+}
+
+.ca-player-hud[data-fullscreen="true"] {
+  max-width: min(920px, calc(100vw - 48px));
+  border-radius: 20px;
+  padding: 8px 16px 10px;
+  background: linear-gradient(
+    180deg,
+    rgb(32 33 30 / 0.78) 0%,
+    rgb(16 17 15 / 0.88) 100%
+  );
+  backdrop-filter: blur(28px) saturate(190%);
+  -webkit-backdrop-filter: blur(28px) saturate(190%);
+  border-top: none;
+  box-shadow:
+    inset 0 1px 0 0 rgb(255 255 255 / 0.2),
+    inset 0 0 0 0.5px rgb(255 255 255 / 0.12),
+    0 16px 38px -6px rgb(0 0 0 / 0.54),
+    0 4px 12px -2px rgb(0 0 0 / 0.34);
+}
+
 .ca-player-controls-shell {
-  padding-top: 4px;
-  padding-right: max(12px, env(safe-area-inset-right, 0px));
-  padding-bottom: max(4px, env(safe-area-inset-bottom, 0px));
-  padding-left: max(12px, env(safe-area-inset-left, 0px));
+  padding: 2px 2px 0;
 }
 
 /* 宽容器使用完整控制行；窄播放器把次级动作收进固定菜单，避免分栏时被视频舞台裁掉。 */
@@ -150,89 +262,104 @@
   max-height: min(70dvh, 480px);
   overflow-y: auto;
   overscroll-behavior: contain;
-  border-radius: 8px;
+  border-radius: 14px;
   background: var(--surface-panel);
-  box-shadow: var(--shadow-pop);
+  backdrop-filter: blur(28px) saturate(190%);
+  -webkit-backdrop-filter: blur(28px) saturate(190%);
+  box-shadow:
+    inset 0 1px 0 0 rgb(255 255 255 / 0.16),
+    inset 0 0 0 1px rgb(255 255 255 / 0.08),
+    var(--shadow-pop);
   scrollbar-gutter: stable;
   -webkit-overflow-scrolling: touch;
 }
 
-/* 常驻进度条（桌面）：贴在视频底边，安全区内缩；悬停时由 ProgressBar 自己加粗。 */
+/* 进度条位于悬浮胶囊顶部，悬停时加粗并浮现播放头圆点。 */
 .ca-progress-shell {
-  padding-top: 2px;
-  padding-right: max(12px, env(safe-area-inset-right, 0px));
-  padding-bottom: max(2px, env(safe-area-inset-bottom, 0px));
-  padding-left: max(12px, env(safe-area-inset-left, 0px));
+  padding: 2px 4px 4px;
 }
 
 .ca-resizer {
   position: relative;
-  /* 网格轨道只有 8px 宽，18px 的热区默认按 start 落位、向右溢出到面板底下，
-     灰色竖条会被后面的面板盖掉一半而看起来偏左；居中落位 + 抬高一层的绘制顺序，
-     让竖条、抓手与分栏边界三者同心。 */
-  justify-self: center;
-  z-index: 1;
-  width: 18px;
+  /* 网格轨道保留 8px 宽（供拖拽热区与测试断言），但底色与右侧阅读纸面无缝相连，
+     仅在紧贴左列边缘（left: 0）画唯一一根 1px 发丝线，彻底消除 8px 灰槽与平行双线；
+     抓手胶囊平时完全隐形（opacity: 0），仅在悬停或按住拖拽时浮现。 */
+  z-index: 2;
+  width: 100%;
   flex: none;
   cursor: col-resize;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: transparent;
-  /* 触摸拖拽时禁止浏览器把手势当成滚动 */
+  background: var(--glass-reading-mask);
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
   -webkit-tap-highlight-color: transparent;
 }
 
-/* 可见竖条：用居中的伪元素，拖动时可超出 8px 轨道变粗而不挤动布局 */
+/* 唯一分栏发丝线：紧贴左列右缘（left: 0），平时仅 1px 极淡墨线，悬停/拖拽时点亮 */
 .ca-resizer::after {
   content: "";
   position: absolute;
   top: 0;
   bottom: 0;
-  left: 50%;
-  width: 10px;
-  transform: translateX(-50%);
-  background: var(--line);
-  transition: width 0.14s, background 0.12s;
+  left: 0;
+  width: 1px;
+  background: var(--border-faint);
+  transition:
+    width var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease);
 }
 
-/* 中间的「抓手」短条：平时灰色较小，悬停略大，拖动时明显放大并高亮 */
+/* 抓手胶囊：平时隐形（opacity: 0），悬停分隔线或按住拖拽时才沿分栏线浮现 */
 .ca-resizer::before {
   content: "";
-  position: relative;
+  position: absolute;
+  top: 50%;
+  left: 0;
   z-index: 1;
-  width: 6px;
-  height: 34px;
+  width: 4px;
+  height: 32px;
+  transform: translate(-50%, -50%);
   border-radius: 999px;
   background: var(--text-3);
-  opacity: 0.55;
-  transition: width 0.14s, height 0.14s, background 0.12s, opacity 0.12s;
+  opacity: 0;
+  transition:
+    width var(--dur-fast) var(--ease),
+    height var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease),
+    opacity var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease);
 }
 
-.ca-resizer:hover::after {
-  background: var(--bg-sunken);
+.ca-resizer:hover::after,
+.ca-resizer:focus-visible::after {
+  width: 1.5px;
+  background: var(--line-strong);
 }
 
-.ca-resizer:hover::before {
-  height: 48px;
-  opacity: 0.9;
+.ca-resizer:hover::before,
+.ca-resizer:focus-visible::before {
+  height: 36px;
+  background: var(--text-2);
+  opacity: 0.78;
 }
 
-/* 拖动中（鼠标按住或手指拖拽，由 JS 加 .is-resizing）：抓手短条明显变粗变长、高亮；竖条保持细 */
+/* 拖动中（鼠标按住或手指拖拽，由 JS 加 .is-resizing）：发丝线与胶囊同步点亮为松烟青 */
 .ca-resizer.is-resizing::after,
 .ca-resizer:active::after {
-  background: var(--bg-sunken);
+  width: 2px;
+  background: color-mix(in srgb, var(--accent) 65%, var(--line));
 }
 
 .ca-resizer.is-resizing::before,
 .ca-resizer:active::before {
-  width: 12px;
-  height: 72px;
+  width: 4px;
+  height: 48px;
   background: var(--accent);
   opacity: 1;
+  box-shadow: 0 0 0 3px var(--accent-weak);
 }
 
 .ca-panel-col {
@@ -242,8 +369,25 @@
   width: 100%;
   display: flex;
   flex-direction: column;
-  background: var(--bg-panel);
+  /* 切勿在 .ca-panel-col 自身声明 backdrop-filter：文稿划选浮层（fixed）依赖视口坐标。
+     分栏线已由左侧紧邻的 .ca-resizer::after 唯一承担，此处不再重复画 border-left。 */
+  background: var(--glass-reading-mask);
   overflow: hidden;
+}
+
+.ca-panel-col::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  -webkit-backdrop-filter: var(--glass-blur-panel);
+  backdrop-filter: var(--glass-blur-panel);
+}
+
+.ca-panel-col > :not(.ca-panel-collapse) {
+  position: relative;
+  z-index: 1;
 }
 
 /* 概览上半区（整体摘要）：默认最多占 45%、余下高度让给「重点章节」；
@@ -254,7 +398,7 @@
   flex-direction: column;
   flex: none;
   max-height: 45%;
-  border-bottom: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--line-soft);
 }
 
 /* 「重点章节」收回贴底后（见 ChaptersPanel：线随章节栏走）：
@@ -282,35 +426,42 @@
 .ca-panel-collapse {
   position: absolute;
   top: 50%;
-  right: 6px;
+  right: 0;
   z-index: 6;
   transform: translateY(-50%);
   display: grid;
   place-items: center;
-  width: 28px;
-  height: 56px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
+  width: 18px;
+  height: 44px;
+  border-radius: 8px 0 0 8px;
+  border: 1px solid var(--line-soft);
+  border-right: none;
   background: var(--bg-panel);
   color: var(--text-3);
   box-shadow: var(--shadow-raise);
-  opacity: 0.55;
-  transition: opacity 0.12s, color 0.12s;
+  opacity: 0;
+  transition:
+    opacity var(--dur-fast) var(--ease),
+    width var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
 }
 
-.ca-panel-col:hover .ca-panel-collapse,
+.ca-panel-col:hover .ca-panel-collapse {
+  opacity: 0.35;
+}
+
+.ca-panel-collapse:hover,
 .ca-panel-collapse:focus-visible {
   opacity: 1;
+  width: 24px;
+  color: var(--text-1);
 }
 
 @media (hover: none) {
   .ca-panel-collapse {
-    opacity: 1;
+    opacity: 0.72;
+    width: 22px;
   }
-}
-
-.ca-panel-collapse:hover {
-  color: var(--text-1);
 }
 
 /* 收起后的展开把手：钉在右缘中间，垂直小竖条 + 图标。 */
@@ -323,14 +474,14 @@
   display: grid;
   place-items: center;
   width: 22px;
-  height: 56px;
+  height: 52px;
   border-radius: 8px 0 0 8px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-soft);
   border-right: none;
   background: var(--bg-panel);
   color: var(--text-3);
   box-shadow: var(--shadow-raise);
-  transition: color 0.12s, width 0.14s var(--ease);
+  transition: color var(--dur-fast) var(--ease), width var(--dur-fast) var(--ease);
 }
 
 .ca-panel-reveal:hover {
@@ -485,3 +636,9 @@ li[data-active] > .ca-chapter .ca-chapter-dot {
   line-height: var(--lh-xs);
   color: var(--text-3);
 }
+
+/* 文稿「整理文稿」收纳层（D03）：默认收起为单行工具栏，点击展开复查/标记/翻译动作 */
+.ca-transcript-organize-popover[data-open="false"] {
+  display: none;
+}
+

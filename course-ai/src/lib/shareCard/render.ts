@@ -136,13 +136,10 @@ function drawFooter(ctx: CanvasRenderingContext2D, top: number, x: number, width
   ctx.fill();
   ctx.font = font(15, 700);
   ctx.fillStyle = INK;
-  ctx.fillText("CoursePilot", x + 48, iconY + 15);
+  ctx.fillText("快学", x + 48, iconY + 15);
   ctx.font = font(12);
   ctx.fillStyle = MUTED;
   ctx.fillText(labels.tagline, x + 48, iconY + 33);
-  ctx.font = font(11);
-  const repo = "github.com/wansui976/CoursePilot";
-  ctx.fillText(repo, x + width - ctx.measureText(repo).width, iconY + 33);
 }
 
 function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {

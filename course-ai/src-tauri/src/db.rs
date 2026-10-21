@@ -16,23 +16,34 @@ impl Db {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let journal_mode = SqliteJournalMode::Truncate;
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let journal_mode = SqliteJournalMode::Wal;
+
         let opts = SqliteConnectOptions::new()
             .filename(db_path)
             .create_if_missing(true)
             .foreign_keys(true)
-            // sqlx 默认 WAL。WAL 依赖 -shm 共享内存(mmap)在多个连接间协调可见性，
-            // 而 iOS 沙箱里 -shm 的 mmap 不可靠:一个池连接写入的值，另一个池连接读不到，
-            // 表现为「设置保存后、关掉再打开就空了」(桌面/Android 的 WAL 正常,故只在 iOS 复现)。
-            // 改用回滚日志(TRUNCATE):靠文件锁协调,读连接直接读主库文件,跨连接读写在 iOS 上也一致。
-            .journal_mode(SqliteJournalMode::Truncate)
+            // iOS 沙箱里 -shm 的 mmap 不可靠，移动端使用回滚日志(TRUNCATE)；
+            // 桌面端启用 WAL + FULL，允许后台 AI 与前台 UI 并发读写。
+            .journal_mode(journal_mode)
             .synchronous(SqliteSynchronous::Full)
-            // 回滚日志下写者持独占锁,多连接并发时给等待窗口,避免直接 SQLITE_BUSY 报错。
             .busy_timeout(Duration::from_secs(5));
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
             .connect_with(opts)
             .await?;
-        sqlx::migrate!("./migrations").run(&pool).await?;
+        let migrator = sqlx::migrate!("./migrations");
+        if let Err(sqlx::migrate::MigrateError::VersionMismatch(39)) = migrator.run(&pool).await {
+            tracing::warn!("migration 39 checksum mismatch detected; re-applying idempotent migration 39");
+            sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 39")
+                .execute(&pool)
+                .await?;
+            migrator.run(&pool).await?;
+        } else {
+            migrator.run(&pool).await?;
+        }
         Ok(Self {
             pool,
             path: db_path.to_owned(),
@@ -104,9 +115,9 @@ mod tests {
         assert_eq!(value.0, "bar");
     }
 
-    // 不要回到 WAL：WAL 的 -shm 共享内存在 iOS 沙箱里不可靠，会导致跨连接读不到刚写入的设置。
+    // 移动端使用 TRUNCATE（规避 iOS 沙箱 -shm mmap 不可靠），桌面端使用 WAL 支持并发读写。
     #[tokio::test]
-    async fn uses_rollback_journal_not_wal() {
+    async fn uses_platform_journal_mode() {
         let dir = tempdir().unwrap();
         let db = Db::connect_and_migrate(&dir.path().join("test.db"))
             .await
@@ -115,7 +126,10 @@ mod tests {
             .fetch_one(&db.pool)
             .await
             .unwrap();
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         assert_eq!(mode.0.to_lowercase(), "truncate");
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        assert_eq!(mode.0.to_lowercase(), "wal");
     }
 
     // 复现该 bug 的本质：写在一个池连接、读在另一个池连接，必须读到刚写的值。

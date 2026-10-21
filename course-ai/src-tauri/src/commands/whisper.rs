@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use tauri::{Emitter, Manager, State};
 use tokio::io::AsyncWriteExt;
 
-const DOWNLOAD_USER_AGENT: &str = "CourseAI/0.1 (https://dev.courseai.app)";
+const DOWNLOAD_USER_AGENT: &str = "QuickLearning/0.3 (https://dev.courseai.app)";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelInfo {

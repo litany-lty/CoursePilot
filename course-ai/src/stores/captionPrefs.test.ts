@@ -11,7 +11,7 @@ describe("captionPrefs", () => {
     const { cycleMode } = useCaptionPrefs.getState();
     cycleMode();
     expect(useCaptionPrefs.getState().mode).toBe("bilingual");
-    expect(localStorage.getItem("course-ai-caption-mode")).toBe("bilingual");
+    expect(localStorage.getItem("quick-learning-caption-mode")).toBe("bilingual");
     cycleMode();
     expect(useCaptionPrefs.getState().mode).toBe("translation");
     cycleMode();
@@ -20,6 +20,6 @@ describe("captionPrefs", () => {
 
   it("persists the target language", () => {
     useCaptionPrefs.getState().setLang("ja");
-    expect(localStorage.getItem("course-ai-translation-lang")).toBe("ja");
+    expect(localStorage.getItem("quick-learning-translation-lang")).toBe("ja");
   });
 });

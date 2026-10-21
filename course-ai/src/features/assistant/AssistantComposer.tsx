@@ -27,6 +27,7 @@ export function AssistantComposer({
   onSend,
   onStop,
   scopeLabel,
+  scopeDisplayLabel,
   scopeOptions,
   scopeChoice,
   onScopeChoice,
@@ -42,6 +43,7 @@ export function AssistantComposer({
   onSend: () => void;
   onStop: () => void;
   scopeLabel: string;
+  scopeDisplayLabel?: string;
   scopeOptions: ScopeOption[];
   scopeChoice: ScopeChoice;
   onScopeChoice: (value: ScopeChoice) => void;
@@ -116,7 +118,7 @@ export function AssistantComposer({
   }, [scopeMenuOpen]);
 
   return (
-    <div className="p-2 pt-1">
+    <div className="border-t border-[var(--glass-border-outer)] bg-[var(--glass-toolbar-bg)] p-2 pt-1.5">
       <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-input)] transition-colors focus-within:border-[var(--border-strong)] motion-reduce:transition-none">
         <textarea
           ref={inputRef}
@@ -145,7 +147,7 @@ export function AssistantComposer({
               className="inline-flex max-w-full items-center gap-1 rounded-full bg-[var(--surface-card)] px-1.5 py-0.5 ca-t-2xs text-[var(--text-muted)] transition-colors hover:text-[var(--text-strong)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
             >
               <AtSign className="h-2.5 w-2.5 flex-none" aria-hidden="true" />
-              <span className="truncate">{scopeLabel}</span>
+              <span className="truncate">{scopeDisplayLabel ?? scopeLabel}</span>
               <ChevronDown className="h-2.5 w-2.5 flex-none opacity-70" aria-hidden="true" />
             </button>
             {scopeMenuOpen && (

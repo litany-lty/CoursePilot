@@ -30,8 +30,8 @@ describe("DatabaseBackupAction", () => {
     mocks.restore.mockReset();
     mocks.share.mockReset();
     mocks.pickPersisted.mockReset();
-    mocks.save.mockResolvedValue("/Users/test/Documents/CoursePilot-backup.db");
-    mocks.create.mockResolvedValue("/Users/test/Documents/CoursePilot-backup.db");
+    mocks.save.mockResolvedValue("/Users/test/Documents/快学-backup.db");
+    mocks.create.mockResolvedValue("/Users/test/Documents/快学-backup.db");
     mocks.restore.mockResolvedValue({
       snapshotPath: "/app/backups/restore/pre-restore.db",
       requiresRestart: true,
@@ -39,7 +39,7 @@ describe("DatabaseBackupAction", () => {
     });
     mocks.share.mockResolvedValue(undefined);
     mocks.pickPersisted.mockResolvedValue({
-      path: "/Users/test/Documents/CoursePilot-backup.db",
+      path: "/Users/test/Documents/快学-backup.db",
       durationMs: null,
     });
   });
@@ -52,16 +52,16 @@ describe("DatabaseBackupAction", () => {
     await waitFor(() =>
       expect(mocks.save).toHaveBeenCalledWith(
         expect.objectContaining({
-          defaultPath: expect.stringMatching(/^CoursePilot-backup-\d{8}-\d{6}\.db$/),
+          defaultPath: expect.stringMatching(/^快学-backup-\d{8}-\d{6}\.db$/),
           filters: [{ name: "SQLite 数据库", extensions: ["db"] }],
         }),
       ),
     );
     expect(mocks.create).toHaveBeenCalledWith(
-      "/Users/test/Documents/CoursePilot-backup.db",
+      "/Users/test/Documents/快学-backup.db",
     );
     expect(await screen.findByRole("status")).toHaveTextContent(
-      "备份完成 · CoursePilot-backup.db",
+      "备份完成 · 快学-backup.db",
     );
   });
 
@@ -89,7 +89,7 @@ describe("DatabaseBackupAction", () => {
 
     const busyButton = await screen.findByRole("button", { name: "备份中…" });
     expect(busyButton).toBeDisabled();
-    finish("/Users/test/Documents/CoursePilot-backup.db");
+    finish("/Users/test/Documents/快学-backup.db");
     expect(await screen.findByRole("status")).toBeInTheDocument();
   });
 
@@ -106,7 +106,7 @@ describe("DatabaseBackupAction", () => {
 
   it("creates an internal snapshot and opens system sharing on mobile", async () => {
     mocks.mobile = true;
-    mocks.create.mockResolvedValue("/app/exports/CoursePilot-backup.db");
+    mocks.create.mockResolvedValue("/app/exports/快学-backup.db");
     render(<DatabaseBackupAction />);
 
     fireEvent.click(screen.getByRole("button", { name: "备份并分享" }));
@@ -114,7 +114,7 @@ describe("DatabaseBackupAction", () => {
     await waitFor(() => expect(mocks.create).toHaveBeenCalledWith(null));
     expect(mocks.save).not.toHaveBeenCalled();
     expect(mocks.share).toHaveBeenCalledWith(
-      "/app/exports/CoursePilot-backup.db",
+      "/app/exports/快学-backup.db",
       "application/vnd.sqlite3",
     );
     expect(await screen.findByRole("status")).toHaveTextContent("备份已打开分享");
@@ -140,17 +140,17 @@ describe("DatabaseBackupAction", () => {
       name: "替换当前学习数据库？",
     });
     expect(dialog).toHaveAttribute("aria-modal", "true");
-    expect(dialog).toHaveTextContent("CoursePilot-backup.db");
+    expect(dialog).toHaveTextContent("快学-backup.db");
 
     fireEvent.click(screen.getByRole("button", { name: "确认恢复" }));
 
     await waitFor(() =>
       expect(mocks.restore).toHaveBeenCalledWith(
-        "/Users/test/Documents/CoursePilot-backup.db",
+        "/Users/test/Documents/快学-backup.db",
       ),
     );
     expect(await screen.findByRole("status")).toHaveTextContent(
-      "正在重启 CoursePilot 完成恢复",
+      "正在重启快学完成恢复",
     );
   });
 
@@ -243,12 +243,12 @@ describe("DatabaseBackupAction", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "从文件恢复…" }));
     expect(
-      await screen.findByText(/完全退出并重新打开 CoursePilot/),
+      await screen.findByText(/完全退出并重新打开快学/),
     ).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "确认恢复" }));
 
     expect(await screen.findByRole("status")).toHaveTextContent(
-      "请完全退出并重新打开 CoursePilot 完成恢复",
+      "请完全退出并重新打开快学完成恢复",
     );
   });
 });

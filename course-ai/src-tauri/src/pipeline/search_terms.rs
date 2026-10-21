@@ -201,6 +201,12 @@ impl TermWeightsBuilder {
         }
     }
 
+    /// 记入未命中的背景文档数量，用于稀疏索引（FTS5）召回候选后补齐总文档数 N，
+    /// 保持与全量扫描完全一致的 BM25 IDF 权重。
+    pub fn add_empty_documents(&mut self, count: usize) {
+        self.documents += count;
+    }
+
     pub fn finish(self) -> TermWeights {
         let n = self.documents as f64;
         let idf = self
@@ -218,6 +224,78 @@ impl TermWeightsBuilder {
             documents: self.documents,
         }
     }
+}
+
+/// 生成写入 `search_fts.tokens` 列的预分词文本（空格分隔）。
+///
+/// 同时收录：
+/// - 拉丁/数字整词（长度 >= 1）及词内单字符兜底；
+/// - 中日韩等非 ASCII 字母连续串的全部相邻二字组（bigram）与单字。
+/// 这样 `query_terms` 切出的二字组、单字查询与拉丁词都能通过 FTS5 `unicode61` 精确或前缀召回。
+pub fn fts_index_tokens(text: &str) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut run: Vec<char> = Vec::new();
+
+    let flush_word = |word: &mut String, tokens: &mut Vec<String>| {
+        if !word.is_empty() {
+            tokens.push(word.clone());
+            if word.chars().count() > 1 {
+                for ch in word.chars() {
+                    tokens.push(ch.to_string());
+                }
+            }
+            word.clear();
+        }
+    };
+    let flush_cjk = |run: &mut Vec<char>, tokens: &mut Vec<String>| {
+        if !run.is_empty() {
+            for &ch in run.iter() {
+                tokens.push(ch.to_string());
+            }
+            for pair in run.windows(2) {
+                tokens.push(pair.iter().collect());
+            }
+            run.clear();
+        }
+    };
+
+    for ch in text.to_lowercase().chars().chain(std::iter::once(' ')) {
+        if ch.is_ascii_alphanumeric() {
+            flush_cjk(&mut run, &mut tokens);
+            word.push(ch);
+        } else if ch.is_alphanumeric() {
+            flush_word(&mut word, &mut tokens);
+            run.push(ch);
+        } else {
+            flush_word(&mut word, &mut tokens);
+            flush_cjk(&mut run, &mut tokens);
+        }
+    }
+    tokens.sort();
+    tokens.dedup();
+    tokens.join(" ")
+}
+
+/// 将 `query_terms` 转换为 FTS5 `MATCH` 表达式。
+/// 若包含非字母数字的特殊兜底词元，则返回 `None` 以便调用方回退扫描。
+pub fn fts_match_expression(terms: &[String]) -> Option<String> {
+    if terms.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(terms.len());
+    for term in terms {
+        if term.is_empty() || !term.chars().all(|c| c.is_alphanumeric()) {
+            return None;
+        }
+        let escaped = term.replace('"', "\"\"");
+        if term.is_ascii() && term.len() >= 2 {
+            parts.push(format!("\"{escaped}\"*"));
+        } else {
+            parts.push(format!("\"{escaped}\""));
+        }
+    }
+    Some(parts.join(" OR "))
 }
 
 #[cfg(test)]

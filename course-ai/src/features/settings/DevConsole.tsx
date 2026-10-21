@@ -16,6 +16,19 @@ function statusClass(status: string): string {
 function LogCard({ entry }: { entry: DevLogEntry }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
+  const needsDetail =
+    open &&
+    !entry.request &&
+    !entry.response &&
+    typeof ipc.dev.logDetail === "function";
+  const { data: detail } = useQuery({
+    queryKey: [...qk.devLogs(), "detail", entry.id] as const,
+    queryFn: () => ipc.dev.logDetail(entry.id),
+    enabled: needsDetail,
+    staleTime: Infinity,
+  });
+  const requestText = detail?.request ?? entry.request;
+  const responseText = detail?.response ?? entry.response;
   return (
     <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)]">
       <button
@@ -43,7 +56,7 @@ function LogCard({ entry }: { entry: DevLogEntry }) {
               {t("devConsole.request")}
             </div>
             <pre className="max-h-64 overflow-auto rounded-md bg-[var(--surface-input)] p-2 text-xs leading-relaxed text-[var(--text-normal)]">
-              {entry.request}
+              {requestText}
             </pre>
           </div>
           <div>
@@ -51,7 +64,7 @@ function LogCard({ entry }: { entry: DevLogEntry }) {
               {t("devConsole.response")}
             </div>
             <pre className="max-h-64 overflow-auto rounded-md bg-[var(--surface-input)] p-2 text-xs leading-relaxed text-[var(--text-normal)]">
-              {entry.response}
+              {responseText}
             </pre>
           </div>
         </div>
@@ -133,13 +146,19 @@ export function DevConsole({ onClose }: { onClose: () => void }) {
   const qc = useQueryClient();
   const { data: logs = [], isFetching } = useQuery({
     queryKey: qk.devLogs(),
-    queryFn: ipc.dev.logs,
-    refetchInterval: 3000,
+    queryFn: () => ipc.dev.logs(false),
+    refetchInterval: () =>
+      typeof document !== "undefined" && document.visibilityState === "hidden"
+        ? false
+        : 3000,
   });
   const { data: usage = [] } = useQuery({
     queryKey: qk.llmUsage(),
     queryFn: ipc.dev.llmUsage,
-    refetchInterval: 3000,
+    refetchInterval: () =>
+      typeof document !== "undefined" && document.visibilityState === "hidden"
+        ? false
+        : 3000,
   });
   const clear = useMutation({
     mutationFn: async () => {
@@ -157,7 +176,8 @@ export function DevConsole({ onClose }: { onClose: () => void }) {
   const failed = logs.length - applied;
 
   async function copyAll() {
-    const text = logs
+    const fullLogs = (await ipc.dev.logs(true).catch(() => logs)) ?? logs;
+    const text = fullLogs
       .map(
         (l) =>
           `[${new Date(l.at_ms).toLocaleTimeString()}] ${l.status}\n请求:\n${l.request}\n回复:\n${l.response}\n`,

@@ -64,6 +64,7 @@ import {
   useAssistantUi,
 } from "@/stores/assistant";
 import { useInlineAsk } from "@/stores/inlineAsk";
+import { usePlayer } from "@/stores/player";
 import { useTheme } from "@/stores/theme";
 import { usePanelWindowing } from "./usePanelWindowing";
 import { ConversationHistory } from "./ConversationHistory";
@@ -228,6 +229,8 @@ function contextLabel(context: AssistantContext, t: TFunction) {
 
 export function AssistantPanel({
   context,
+  videoTitle,
+  courseName,
   onNavigate,
   onActionApplied,
   compact = false,
@@ -235,6 +238,10 @@ export function AssistantPanel({
   launcherVisible = true,
 }: {
   context: AssistantContext;
+  /** 当前视频标题（用于具体化范围标签与返回文稿按钮，D04/D05）。 */
+  videoTitle?: string | null;
+  /** 当前课程名称（用于具体化范围标签，D05）。 */
+  courseName?: string | null;
   /** 打开视频 / 跳转由外层执行——只有它知道播放器和路由。 */
   onNavigate: (action: AssistantAction) => void;
   /** 确认动作落地后同步外层选择态，例如删除正在观看的视频。 */
@@ -373,16 +380,61 @@ export function AssistantPanel({
   }
   const resolvedContext = scopedContext(resolvedScope);
   const scopeLabel = contextLabel(resolvedContext, t);
+  const videoTitleByIdRef = useRef(new Map<string, string>());
+  const courseNameByIdRef = useRef(new Map<string, string>());
+  if (context.video_id && videoTitle) {
+    videoTitleByIdRef.current.set(context.video_id, videoTitle);
+  }
+  if (context.course_id && courseName) {
+    courseNameByIdRef.current.set(context.course_id, courseName);
+  }
+  const scopeDisplayLabel = resolvedContext.video_id
+    ? videoTitle
+      ? resolvedContext.position_ms != null && resolvedContext.position_ms > 0
+        ? t("assistant.scopeNamedVideoAt", {
+            title: videoTitle,
+            position: formatPosition(resolvedContext.position_ms),
+          })
+        : t("assistant.scopeNamedVideo", { title: videoTitle })
+      : scopeLabel
+    : resolvedContext.course_id
+      ? courseName
+        ? t("assistant.scopeNamedCourse", { name: courseName })
+        : scopeLabel
+      : scopeLabel;
+  function turnContextLabel(turnContext?: AssistantContext): string | undefined {
+    if (!turnContext) return undefined;
+    if (turnContext.video_id) {
+      const knownTitle = videoTitleByIdRef.current.get(turnContext.video_id);
+      if (knownTitle) {
+        return turnContext.position_ms != null && turnContext.position_ms > 0
+          ? `${knownTitle} · ${formatPosition(turnContext.position_ms)}`
+          : knownTitle;
+      }
+      return contextLabel(turnContext, t);
+    }
+    if (turnContext.course_id) {
+      return (
+        courseNameByIdRef.current.get(turnContext.course_id) ??
+        t("assistant.scopeCurrentCourse")
+      );
+    }
+    return undefined;
+  }
   const scopeOptions: ScopeOption[] = [
     { value: "auto", label: t("assistant.scopeAuto"), enabled: true },
     {
       value: "video",
-      label: t("assistant.scopeCurrentVideo"),
+      label: videoTitle
+        ? t("assistant.scopeNamedVideo", { title: videoTitle })
+        : t("assistant.scopeCurrentVideo"),
       enabled: Boolean(context.video_id),
     },
     {
       value: "course",
-      label: t("assistant.scopeCurrentCourse"),
+      label: courseName
+        ? t("assistant.scopeNamedCourse", { name: courseName })
+        : t("assistant.scopeCurrentCourse"),
       enabled: Boolean(context.course_id),
     },
     { value: "all", label: t("assistant.scopeAllCourses"), enabled: true },
@@ -805,7 +857,19 @@ export function AssistantPanel({
     const turnId = crypto.randomUUID();
     const historyAtSend = historyRef.current;
     // 范围选择在发送时定格：这轮「这个视频」指的是谁，就按那个上下文发出去、也按它存下来。
-    const askContext = scopedContext(resolvedScope);
+    // Home 不订阅高频时钟 tick，发送消息时按需读取播放器最新时刻。
+    const baseScoped = scopedContext(resolvedScope);
+    const playerState = usePlayer.getState();
+    const livePositionMs =
+      baseScoped.video_id &&
+      baseScoped.position_ms == null &&
+      playerState.videoId === baseScoped.video_id
+        ? playerState.currentMs
+        : baseScoped.position_ms;
+    const askContext: AssistantContext = {
+      ...baseScoped,
+      position_ms: baseScoped.video_id ? livePositionMs : null,
+    };
     activeRequestRef.current = requestId;
     if (rememberQuestion) {
       recentQuestionsRef.current = appendRecentAssistantQuestion(question);
@@ -1502,13 +1566,13 @@ export function AssistantPanel({
           ? { bottom: panelBottom, transform: sheetDragY != null ? `translateY(${sheetDragY}px)` : undefined }
           : { left: position.x, top: position.y, width: panelWidth }
       }
-      className={`${panelShown ? "flex" : "hidden"} ${shell} flex-col border-[var(--border-subtle)] bg-[var(--surface-panel)] shadow-[var(--shadow-pop)] ${
+      className={`${panelShown ? "flex" : "hidden"} ${shell} ca-assistant-panel flex-col overflow-hidden border-[var(--glass-border-outer)] ${
         snapSide ? "ring-2 ring-[var(--accent)]" : ""
       } ${sheetDragY != null ? "transition-none" : ""}`}
     >
       {mobile && (
         <div
-          className="flex flex-none justify-center pb-1 pt-2"
+          className="flex flex-none justify-center bg-[var(--glass-toolbar-bg)] pb-1 pt-2"
           onPointerDown={beginSheetCloseDrag}
         >
           <span className="h-1 w-10 rounded-full bg-[var(--border-control)]" aria-hidden="true" />
@@ -1543,12 +1607,12 @@ export function AssistantPanel({
           />
         </div>
       )}
-      <header className="flex items-center gap-1 border-b border-[var(--border-faint)] px-3 py-2">
+      <header className="flex items-center gap-1 border-b border-[var(--glass-border-outer)] bg-[var(--glass-toolbar-bg)] px-3 py-2 shadow-[var(--glass-highlight-inner)]">
         {/* 提问范围原先挤在标题旁边，11px 一行灰字。它决定了「这个视频」指的是谁，
             该待在你打字的地方，而不是滚动区顶上那条最容易被忽略的边。 */}
         {mobile ? (
           <>
-            <Sparkles className="h-4 w-4 flex-none text-[var(--accent-text)]" />
+            <Sparkles className="h-4 w-4 flex-none text-[var(--ai-text)]" />
             <span
               id="assistant-panel-title"
               className="min-w-0 flex-1 text-sm font-medium text-[var(--text-strong)]"
@@ -1566,7 +1630,7 @@ export function AssistantPanel({
             className="-ml-1 flex min-w-0 flex-1 touch-none select-none items-center gap-1.5 rounded-md px-1 py-1 text-left cursor-grab active:cursor-grabbing focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
           >
             <GripHorizontal className="h-4 w-4 flex-none text-[var(--text-faint)]" />
-            <Sparkles className="h-4 w-4 flex-none text-[var(--accent-text)]" />
+            <Sparkles className="h-4 w-4 flex-none text-[var(--ai-text)]" />
             <span
               id="assistant-panel-title"
               className="min-w-0 flex-1 text-sm font-medium text-[var(--text-strong)]"
@@ -1670,6 +1734,16 @@ export function AssistantPanel({
             )}
           </div>
         )}
+        {!mobile && Boolean(videoTitle) && (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => collapseToNearestSide(true)}
+            className="ca-touch-44 h-7 px-2 text-xs text-[var(--text-muted)] hover:text-[var(--text-strong)]"
+          >
+            {t("assistant.backToStudy")}
+          </Button>
+        )}
         <Button
           size="icon"
           variant="ghost"
@@ -1682,7 +1756,7 @@ export function AssistantPanel({
         </Button>
       </header>
 
-      <div className="relative flex min-h-0 flex-1 flex-col">
+      <div className="relative flex min-h-0 flex-1 flex-col bg-transparent">
       {historyOpen ? (
         <ConversationHistory
           conversations={conversationState}
@@ -1728,7 +1802,7 @@ export function AssistantPanel({
       >
         {turns.length === 0 && !busy && !error && (
           <AssistantEmptyState
-            scopeLabel={scopeLabel}
+            scopeLabel={scopeDisplayLabel}
             context={resolvedContext}
             actionExecutionBusy={actionExecutionBusy}
             onSend={(prompt) => void send(prompt)}
@@ -1760,6 +1834,7 @@ export function AssistantPanel({
               onExecutionStart={(id, actions) => beginActionExecution(id, actions, conversationEpoch)}
               onExecutionEnd={endActionExecution}
               onApplied={onActionApplied}
+              turnScopeLabel={turnContextLabel(turn.context)}
             />
           </div>
         ))}
@@ -1799,6 +1874,7 @@ export function AssistantPanel({
           onSend={() => void send()}
           onStop={stop}
           scopeLabel={scopeLabel}
+          scopeDisplayLabel={scopeDisplayLabel}
           scopeOptions={scopeOptions}
           scopeChoice={scopeChoice}
           onScopeChoice={setScopeChoice}

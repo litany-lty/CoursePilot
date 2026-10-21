@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { listen } from "@tauri-apps/api/event";
 import { ipc } from "@/lib/ipc";
 import { qk } from "@/lib/queryKeys";
+import { queries } from "@/lib/queries";
+import { canPreprocess, preprocessingSummary } from "@/lib/videoActions";
 import { humanizeError } from "@/lib/errors";
 import { currentStage, overallProgress } from "@/lib/pipelineProgress";
 import type { Video } from "@/lib/types";
@@ -40,9 +43,17 @@ export function useProcessingQueue({
   >({});
   const jobRequestRef = useRef<Record<string, number>>({});
   const requestedJobIdsRef = useRef<Set<string>>(new Set());
+  // 用户刚取消的视频。后台如果还没把状态写完，不要把它立刻加回队列，否则卡片会一闪一闪。
+  const suppressedRef = useRef<Set<string>>(new Set());
+  const admittingRef = useRef<Set<string>>(new Set());
+  const courseAdmissionRef = useRef<Set<string>>(new Set());
+  const [lastEnqueued, setLastEnqueued] = useState<{ courseId: string; count: number } | null>(null);
+  const [requestError, setRequestError] = useState<unknown>(null);
+  const terminalStatesRef = useRef<Record<string, string>>({});
 
   const {
     data: activeProcessingData,
+    dataUpdatedAt: activeProcessingUpdatedAt,
     isSuccess: activeProcessingSuccess,
     isError: activeProcessingError,
     error: activeProcessingErrorObj,
@@ -60,6 +71,7 @@ export function useProcessingQueue({
   const loadJobsForVideo = useCallback(
     (videoId: string) => {
       const requestId = (jobRequestRef.current[videoId] ?? 0) + 1;
+      const requestStartedAt = Date.now();
       jobRequestRef.current[videoId] = requestId;
       setJobLoadStateByVideo((states) => ({
         ...states,
@@ -69,7 +81,18 @@ export function useProcessingQueue({
         .jobs(videoId)
         .then((rows) => {
           if (jobRequestRef.current[videoId] !== requestId) return;
-          rows.forEach((job) =>
+          const currentByStage = useJobs.getState().byVideo[videoId] ?? {};
+          rows.forEach((job) => {
+            const prev = currentByStage[job.stage];
+            if (
+              prev &&
+              prev.updatedAt &&
+              prev.updatedAt >= requestStartedAt &&
+              (prev.status === "running" || prev.status === "done") &&
+              job.status === "pending"
+            ) {
+              return;
+            }
             setJob({
               video_id: job.video_id,
               job_id: job.id,
@@ -77,8 +100,8 @@ export function useProcessingQueue({
               status: job.status,
               progress: job.progress,
               message: job.message,
-            }),
-          );
+            });
+          });
           setJobLoadStateByVideo((states) => ({
             ...states,
             [videoId]: { status: "ready" },
@@ -116,13 +139,59 @@ export function useProcessingQueue({
   }, [activeProcessingVideos, loadJobsForVideo, refetchActiveProcessing]);
 
   useEffect(() => {
-    if (activeProcessingSuccess) {
-      setQueuedVideos((items) => {
-        const known = new Set(items.map((item) => item.id));
-        const recovered = activeProcessingVideos.filter((video) => !known.has(video.id));
-        return recovered.length > 0 ? [...recovered, ...items] : items;
+    if (!activeProcessingSuccess) return;
+    const activeIds = new Set(activeProcessingVideos.map((video) => video.id));
+    setQueuedVideos((items) => {
+      const liveJobs = useJobs.getState().byVideo;
+      const retained = items.filter((video) => {
+        const stages = Object.values(liveJobs[video.id] ?? {});
+        const isPaused = stages.some(
+          (job) => job.status === "canceled" && job.message?.trim() === "已暂停",
+        );
+        const finished =
+          !isPaused &&
+          stages.length > 0 &&
+          stages.every((job) => job.status === "done" || job.status === "canceled");
+        return (
+          activeIds.has(video.id) ||
+          admittingRef.current.has(video.id) ||
+          isPaused ||
+          !finished
+        );
       });
-    }
+      const known = new Set(retained.map((item) => item.id));
+      const recovered = activeProcessingVideos.filter(
+        (video) => !known.has(video.id) && !suppressedRef.current.has(video.id),
+      );
+      if (retained.length === items.length && recovered.length === 0) return items;
+      return [...recovered, ...retained];
+    });
+  }, [activeProcessingSuccess, activeProcessingVideos, activeProcessingUpdatedAt]);
+
+  useEffect(() => {
+    const unlistenFinished = Promise.resolve(
+      listen<string>("pipeline:finished", (event) => {
+        void refetchActiveProcessing();
+        if (event?.payload) {
+          void queryClient.invalidateQueries({ queryKey: qk.playbackMarks(event.payload) });
+          void queryClient.invalidateQueries({ queryKey: qk.transcriptReview(event.payload) });
+        }
+      }),
+    ).catch(() => undefined);
+    const unlistenMarks = Promise.resolve(
+      listen<string>("playback-marks:updated", (event) => {
+        if (event?.payload) {
+          void queryClient.invalidateQueries({ queryKey: qk.playbackMarks(event.payload) });
+        }
+      }),
+    ).catch(() => undefined);
+    return () => {
+      void unlistenFinished.then((stop) => stop?.());
+      void unlistenMarks.then((stop) => stop?.());
+    };
+  }, [queryClient, refetchActiveProcessing]);
+
+  useEffect(() => {
     const processing = new Map<string, Video>();
     [
       ...(activeProcessingSuccess ? activeProcessingVideos : []),
@@ -162,12 +231,32 @@ export function useProcessingQueue({
     Object.keys(jobsByVideo).forEach((videoId) => {
       const jobs = jobsByVideo[videoId];
       if (!jobs) return;
-      // 文稿在 ASR 完成时已经落库。只在该阶段首次进入 done 时刷新一次视频列表，
-      // 这样即使没有配置 LLM、后续 AI 任务全被取消，菜单也能拿到最新的 has_transcript。
+      let changed = false;
+      for (const job of Object.values(jobs)) {
+        if (!["done", "failed", "canceled"].includes(job.status)) continue;
+        const key = `${videoId}:${job.stage}`;
+        // 只按终态去重：同一阶段重复上报 done/failed 时，message 可能变化，
+        // 但视频列表状态不会因此改变，不应再触发一次整表刷新。
+        const signature = job.status;
+        if (terminalStatesRef.current[key] !== signature) {
+          terminalStatesRef.current[key] = signature;
+          changed = true;
+        }
+      }
+      if (changed) {
+        void queryClient.invalidateQueries({ queryKey: qk.videos.all() });
+        void queryClient.invalidateQueries({ queryKey: qk.courseOverview() });
+        if (Object.values(jobs).every((job) => !["running", "pending"].includes(job.status))) {
+          void queryClient.invalidateQueries({ queryKey: qk.processingVideos() });
+        }
+      }
+      // 空讲稿在非活跃任务下停止轮询；ASR 进入 done 时主动触发一次讲稿与播放标记刷新。
       const asrKey = `${videoId}:asr`;
       if (jobs.asr?.status === "done" && !generatedAfterAsr.current.has(asrKey)) {
         generatedAfterAsr.current.add(asrKey);
-        queryClient.invalidateQueries({ queryKey: qk.videos.all() });
+        void queryClient.invalidateQueries({ queryKey: qk.transcripts(videoId) });
+        void queryClient.invalidateQueries({ queryKey: qk.transcriptReview(videoId) });
+        void queryClient.invalidateQueries({ queryKey: qk.playbackMarks(videoId) });
       }
       for (const stage of ["slides", "slides_ocr"] as const) {
         const key = `${videoId}:${stage}`;
@@ -180,38 +269,20 @@ export function useProcessingQueue({
           }
         }
       }
-      // 后端各 AI 任务完成 → 刷新对应面板（各刷一次）。
+      // 后端各 AI 任务完成 → 刷新对应面板（各刷一次）；章节或摘要完成时同步刷新播放重点标记。
       for (const stage of ["chapters", "summary", "notes", "quiz", "mindmap"] as const) {
         const key = `${videoId}:${stage}`;
         if (jobs[stage]?.status === "done" && !generatedAfterAsr.current.has(key)) {
           generatedAfterAsr.current.add(key);
           queryClient.invalidateQueries({ queryKey: qk.artifact(stage, videoId) });
           queryClient.invalidateQueries({ queryKey: qk.videos.list(selectedCourseId) });
+          if (stage === "chapters" || stage === "summary") {
+            void queryClient.invalidateQueries({ queryKey: qk.playbackMarks(videoId) });
+          }
         }
       }
     });
   }, [jobsByVideo, queryClient, selectedCourseId]);
-
-  // 处理完成（asr 完成或被取消）后把视频移出处理队列；失败的保留以显示错误。
-  // 留一点时间让用户看到 100% 再消失。后端续跑的 AI 任务在后台继续，不影响视频已可用。
-  useEffect(() => {
-    const timers: number[] = [];
-    queuedVideos.forEach((video) => {
-      const active = activeJobFor(video.id);
-      if (active?.status === "done" || active?.status === "canceled") {
-        timers.push(
-          window.setTimeout(() => {
-            setQueuedVideos((items) =>
-              items.filter((item) => item.id !== video.id),
-            );
-          }, 1200),
-        );
-      }
-    });
-    return () => timers.forEach((timer) => window.clearTimeout(timer));
-    // activeJobFor 只读 jobsByVideo，已在依赖里；它本身每次渲染重建，加进去反而每帧重跑。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jobsByVideo, queuedVideos]);
 
   useEffect(() => {
     if (!queueOpen || queuedVideos.length === 0) return;
@@ -221,34 +292,101 @@ export function useProcessingQueue({
     return () => window.clearInterval(timer);
   }, [queueOpen, queuedVideos.length]);
 
-  function startProcessing(video: Video) {
+  function prepareAdmission(video: Video) {
     const videoId = video.id;
-    // 清掉这个视频的全部「已处理」标记：不仅 videoId，还有各 AI 阶段的
-    // `${videoId}:${stage}`。否则重新处理后，阶段键仍在集合里，后端续跑的
-    // 章节/摘要/笔记/出题/脑图完成时不会触发面板刷新，用户会看到旧内容。
+    if (admittingRef.current.has(videoId)) return false;
+    const live = useJobs.getState().byVideo[videoId] ?? {};
+    // 合成占位（start-<id>）只用于让界面立刻有「排队中」反馈；真实任务失败后它可能
+    // 永远停在 pending。只要没有真实阶段仍在跑，就不该阻止用户重试。
+    const syntheticId = `start-${videoId}`;
+    const hasInterruptedStage = Object.values(live).some(
+      (job) =>
+        job.status === "failed" ||
+        (job.status === "canceled" &&
+          (job.message === "已取消" || job.message === "已暂停" || !job.message)),
+    );
+    const activeRealJob =
+      !hasInterruptedStage &&
+      Object.values(live).some(
+        (job) =>
+          (job.status === "running" || job.status === "pending") &&
+          job.job_id !== syntheticId,
+      );
+    if (queuedVideos.some((item) => item.id === videoId) && activeRealJob) return false;
+    admittingRef.current.add(videoId);
+    suppressedRef.current.delete(videoId);
+    requestedJobIdsRef.current.add(videoId);
+    jobRequestRef.current[videoId] = (jobRequestRef.current[videoId] ?? 0) + 1;
+    setRequestError(null);
     for (const key of [...generatedAfterAsr.current]) {
-      if (key === videoId || key.startsWith(`${videoId}:`)) {
-        generatedAfterAsr.current.delete(key);
+      if (key === videoId || key.startsWith(`${videoId}:`)) generatedAfterAsr.current.delete(key);
+    }
+    if (Object.keys(live).length === 0) {
+      setJob({ video_id: videoId, job_id: `start-${videoId}`, stage: "audio", status: "pending", progress: 0, message: null });
+    } else {
+      for (const job of Object.values(live)) {
+        if (job.status !== "done") setJob({ ...job, status: "pending", progress: 0, message: null });
       }
     }
-    resetJobs(videoId);
     if (dismissProcessing.variables === videoId) dismissProcessing.reset();
+    return true;
+  }
+
+  function admissionFailed(videoId: string, error: unknown) {
+    setRequestError(error);
+    const job = Object.values(useJobs.getState().byVideo[videoId] ?? {}).find((item) => item.status !== "done");
+    setJob({ video_id: videoId, job_id: job?.job_id ?? `start-${videoId}`, stage: job?.stage ?? "audio", status: "failed", progress: 0, message: humanizeError(error) });
+  }
+
+  function startProcessing(video: Video) {
+    if (!prepareAdmission(video)) return;
+    setQueuedVideos((items) => [...items.filter((item) => item.id !== video.id), video]);
+    setLastEnqueued({ courseId: video.course_id, count: 1 });
+    void ipc.pipeline.process(video.id)
+      .then(() => {
+        loadJobsForVideo(video.id);
+        void queryClient.invalidateQueries({ queryKey: qk.videos.all() });
+        void queryClient.invalidateQueries({ queryKey: qk.processingVideos() });
+      })
+      .catch((error: unknown) => admissionFailed(video.id, error))
+      .finally(() => admittingRef.current.delete(video.id));
+  }
+
+  function startProcessingMany(videos: Video[]) {
+    const targets = videos.filter(prepareAdmission);
+    if (targets.length === 0) return;
     setQueuedVideos((items) => {
-      const existing = items.some((item) => item.id === videoId);
-      return existing
-        ? items.map((item) => (item.id === videoId ? video : item))
-        : [video, ...items];
+      const ids = new Set(targets.map((video) => video.id));
+      return [...items.filter((video) => !ids.has(video.id)), ...targets];
     });
-    void ipc.pipeline.process(videoId).catch((error) => {
-      setJob({
-        video_id: videoId,
-        job_id: `start-${videoId}`,
-        stage: "audio",
-        status: "failed",
-        progress: 0,
-        message: humanizeError(error),
-      });
-    });
+    setLastEnqueued({ courseId: targets[0].course_id, count: targets.length });
+    void ipc.pipeline.processMany(targets.map((video) => video.id))
+      .then(() => {
+        targets.forEach((video) => loadJobsForVideo(video.id));
+        void queryClient.invalidateQueries({ queryKey: qk.videos.all() });
+        void queryClient.invalidateQueries({ queryKey: qk.processingVideos() });
+      })
+      .catch((error: unknown) => targets.forEach((video) => admissionFailed(video.id, error)))
+      .finally(() => targets.forEach((video) => admittingRef.current.delete(video.id)));
+  }
+
+  async function startCourseProcessing(courseId: string) {
+    if (courseAdmissionRef.current.has(courseId)) return;
+    courseAdmissionRef.current.add(courseId);
+    setRequestError(null);
+    try {
+      const videos = await queryClient.fetchQuery(queries.videos(courseId));
+      const queuedIds = new Set(queuedVideos.map((video) => video.id));
+      const live = useJobs.getState().byVideo;
+      const targets = videos.filter((video) =>
+        canPreprocess(preprocessingSummary(video, live[video.id], queuedIds.has(video.id))));
+      if (targets.length === 0) setLastEnqueued({ courseId, count: 0 });
+      else startProcessingMany(targets);
+    } catch (error) {
+      setRequestError(error);
+    } finally {
+      courseAdmissionRef.current.delete(courseId);
+    }
   }
 
   const dismissProcessing = useMutation({
@@ -259,6 +397,7 @@ export function useProcessingQueue({
         items?.filter((item) => item.id !== videoId),
       );
       resetJobs(videoId);
+      void queryClient.invalidateQueries({ queryKey: qk.videos.all() });
     },
   });
 
@@ -268,11 +407,137 @@ export function useProcessingQueue({
   }
 
   // 批量「全部取消」：逐个取消运行中/排队中的任务（各自失败互不影响）。
-  function cancelAllProcessing() {
-    for (const video of queuedVideos) {
-      const job = activeJobFor(video.id);
-      const canCancel = job?.status === "running" || job?.status === "pending";
-      if (canCancel) void ipc.pipeline.cancel(video.id);
+  function suppressQueuedVideo(videoId: string) {
+    suppressedRef.current.add(videoId);
+    setQueuedVideos((items) => items.filter((item) => item.id !== videoId));
+    for (const job of Object.values(useJobs.getState().byVideo[videoId] ?? {})) {
+      if (job.status === "pending" || job.status === "running") {
+        setJob({ ...job, status: "canceled", progress: 0, message: "已取消" });
+      }
+    }
+    queryClient.setQueryData<Video[]>(qk.processingVideos(), (items) =>
+      items?.filter((item) => item.id !== videoId),
+    );
+  }
+
+  async function cancelQueuedVideo(videoId: string) {
+    setRequestError(null);
+    try {
+      await ipc.pipeline.cancel(videoId);
+      suppressQueuedVideo(videoId);
+      void queryClient.invalidateQueries({ queryKey: qk.videos.all() });
+      void queryClient.invalidateQueries({ queryKey: qk.processingVideos() });
+    } catch (error) {
+      setRequestError(error);
+    }
+  }
+
+  async function cancelCourseProcessing(courseId: string) {
+    const targets = queuedVideos.filter((video) => {
+      if (video.course_id !== courseId) return false;
+      const active = activeJobFor(video.id);
+      return active?.status === "running" || active?.status === "pending"
+        || (!active && video.processed_status === "processing");
+    });
+    await Promise.all(targets.map((video) => cancelQueuedVideo(video.id)));
+  }
+
+  async function cancelAllProcessing() {
+    setRequestError(null);
+    const ids = queuedVideos.map((video) => video.id);
+    try {
+      await ipc.pipeline.cancelAll();
+      for (const id of ids) suppressQueuedVideo(id);
+      void queryClient.invalidateQueries({ queryKey: qk.videos.all() });
+      void queryClient.invalidateQueries({ queryKey: qk.processingVideos() });
+    } catch (error) {
+      setRequestError(error);
+    }
+  }
+
+  function markVideoPausedLocally(videoId: string) {
+    suppressedRef.current.delete(videoId);
+    const currentStages = Object.values(useJobs.getState().byVideo[videoId] ?? {});
+    if (currentStages.length === 0) {
+      setJob({
+        video_id: videoId,
+        job_id: `pause-${videoId}`,
+        stage: "audio",
+        status: "canceled",
+        progress: 0,
+        message: "已暂停",
+      });
+    } else {
+      for (const job of currentStages) {
+        if (job.status === "pending" || job.status === "running") {
+          setJob({ ...job, status: "canceled", message: "已暂停" });
+        }
+      }
+    }
+  }
+
+  async function pauseQueuedVideo(videoId: string) {
+    setRequestError(null);
+    try {
+      if (typeof ipc.pipeline.pause === "function") {
+        await ipc.pipeline.pause(videoId);
+      } else {
+        await ipc.pipeline.cancel(videoId);
+      }
+      markVideoPausedLocally(videoId);
+      void queryClient.invalidateQueries({ queryKey: qk.videos.all() });
+      void queryClient.invalidateQueries({ queryKey: qk.processingVideos() });
+    } catch (error) {
+      setRequestError(error);
+    }
+  }
+
+  async function pauseCourseProcessing(courseId: string) {
+    const targets = queuedVideos.filter((video) => {
+      if (video.course_id !== courseId) return false;
+      const active = activeJobFor(video.id);
+      return (
+        active?.status === "running" ||
+        active?.status === "pending" ||
+        (!active && video.processed_status === "processing")
+      );
+    });
+    await Promise.all(targets.map((video) => pauseQueuedVideo(video.id)));
+  }
+
+  async function pauseAllProcessing() {
+    setRequestError(null);
+    const targets = queuedVideos.filter((video) => {
+      const active = activeJobFor(video.id);
+      return (
+        active?.status === "running" ||
+        active?.status === "pending" ||
+        (!active && video.processed_status === "processing")
+      );
+    });
+    try {
+      if (typeof ipc.pipeline.pauseAll === "function") {
+        await ipc.pipeline.pauseAll();
+      } else {
+        await ipc.pipeline.cancelAll();
+      }
+      for (const video of targets) {
+        markVideoPausedLocally(video.id);
+      }
+      void queryClient.invalidateQueries({ queryKey: qk.videos.all() });
+      void queryClient.invalidateQueries({ queryKey: qk.processingVideos() });
+    } catch (error) {
+      setRequestError(error);
+    }
+  }
+
+  function resumeAllPausedProcessing() {
+    const pausedVideos = queuedVideos.filter((video) => {
+      const active = activeJobFor(video.id);
+      return active?.status === "canceled" && active?.message?.trim() === "已暂停";
+    });
+    if (pausedVideos.length > 0) {
+      startProcessingMany(pausedVideos);
     }
   }
 
@@ -325,6 +590,9 @@ export function useProcessingQueue({
 
   return {
     queuedVideos,
+    lastEnqueued,
+    requestError,
+    startCourseProcessing,
     jobLoadStateByVideo,
     activeProcessingLoading,
     activeProcessingError,
@@ -332,9 +600,16 @@ export function useProcessingQueue({
     retryActiveProcessing,
     retryJobsForVideo,
     startProcessing,
+    startProcessingMany,
     dismissProcessing,
     removeQueuedVideo,
     cancelAllProcessing,
+    cancelCourseProcessing,
+    cancelQueuedVideo,
+    pauseAllProcessing,
+    pauseCourseProcessing,
+    pauseQueuedVideo,
+    resumeAllPausedProcessing,
     retryFailedAll,
     activeJobFor,
     pipelineProgressFor,

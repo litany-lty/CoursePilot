@@ -142,4 +142,81 @@ describe("ProgressBar", () => {
     expect(screen.queryByTestId("danmaku-heat")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /弹幕高峰/ })).not.toBeInTheDocument();
   });
+
+  it("renders key-point markers on the progress track when keyMarks are passed", () => {
+    usePlayer.setState({ currentMs: 0, durationMs: 60_000 });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ProgressBar
+          videoId="v1"
+          skipRanges={[]}
+          keyMarks={[
+            {
+              segment_idx: 2,
+              start_ms: 15_000,
+              end_ms: 22_000,
+              kind: "key",
+              label: "核心定理推导",
+            },
+          ]}
+          onSeek={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    expect(screen.getAllByTestId("key-mark-dot")).toHaveLength(1);
+  });
+
+  it("derives sparse start-point keyMarks from Overview summary or chapters instead of dense sentence marks", async () => {
+    const { deriveOverviewKeyMarks } = await import("@/lib/playbackMarks");
+    const denseFallback = Array.from({ length: 100 }, (_, i) => ({
+      id: i + 1,
+      start_ms: (i + 1) * 3_000,
+      end_ms: (i + 1) * 3_000 + 2_000,
+      kind: "key" as const,
+      label: "",
+    }));
+    const fromSummary = deriveOverviewKeyMarks({
+      summary: "## 核心要点\n- 四象对应斗数四化 [02:00]\n- 五行相生顺序：木火土金水 [05:30]",
+      segments: [
+        { segment_idx: 10, start_ms: 119_500, end_ms: 123_000 },
+        { segment_idx: 25, start_ms: 329_000, end_ms: 334_000 },
+      ],
+      fallbackMarks: denseFallback,
+    });
+    expect(fromSummary).toEqual([
+      {
+        id: -1,
+        segment_idx: 10,
+        start_ms: 119_500,
+        end_ms: 123_000,
+        kind: "key",
+        label: "四象对应斗数四化",
+      },
+      {
+        id: -2,
+        segment_idx: 25,
+        start_ms: 329_000,
+        end_ms: 334_000,
+        kind: "key",
+        label: "五行相生顺序",
+      },
+    ]);
+
+    const fromChapters = deriveOverviewKeyMarks({
+      summary: "# 课程摘要\n无时间戳段落",
+      chapters: [
+        { start_ms: 0, title: "课程大纲与今日主题" },
+        { start_ms: 148_000, title: "地支固定位置与口诀" },
+        { start_ms: 367_000, title: "地支生肖与时空含义" },
+      ],
+      fallbackMarks: denseFallback,
+    });
+    expect(fromChapters.map((m) => [m.start_ms, m.label])).toEqual([
+      [148_000, "地支固定位置与口诀"],
+      [367_000, "地支生肖与时空含义"],
+    ]);
+  });
 });

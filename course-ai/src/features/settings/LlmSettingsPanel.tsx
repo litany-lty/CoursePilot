@@ -172,12 +172,18 @@ export function LlmSettingsPanel({
     setProfiles((ps) => ps.map((p) => (p.id === id ? { ...p, ...patch } : p)));
   }
 
-  function add() {
+  function add(preset?: { name: string; base_url: string; model: string }) {
     clearSaveFeedback();
     const id = uid();
     setProfiles((ps) => [
       ...ps,
-      { id, name: t("llmSettings.newProfile"), kind: "openai", base_url: DEFAULT_BASE, model: "gpt-4o-mini" },
+      {
+        id,
+        name: preset?.name ?? t("llmSettings.newProfile"),
+        kind: "openai",
+        base_url: preset?.base_url ?? DEFAULT_BASE,
+        model: preset?.model ?? "gpt-4o-mini",
+      },
     ]);
     setActiveId((current) => current ?? id);
   }
@@ -279,11 +285,49 @@ export function LlmSettingsPanel({
 
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between">
-        <Button size="sm" variant="outline" onClick={add}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Button size="sm" variant="outline" onClick={() => add()}>
           <Plus className="h-3.5 w-3.5" />
           {t("llmSettings.add")}
         </Button>
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          <span className="text-[var(--text-faint)]">
+            {t("llmSettings.quickPresets", "快捷预设：")}
+          </span>
+          {(
+            [
+              {
+                name: "DeepSeek",
+                base_url: "https://api.deepseek.com/v1",
+                model: "deepseek-chat",
+              },
+              {
+                name: "通义千问",
+                base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                model: "qwen-plus",
+              },
+              {
+                name: "SiliconFlow",
+                base_url: "https://api.siliconflow.cn/v1",
+                model: "deepseek-ai/DeepSeek-V3",
+              },
+              {
+                name: "Ollama",
+                base_url: "http://localhost:11434/v1",
+                model: "qwen2.5:7b",
+              },
+            ] as const
+          ).map((preset) => (
+            <button
+              key={preset.name}
+              type="button"
+              onClick={() => add(preset)}
+              className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-input)] px-2.5 py-0.5 text-[var(--text-muted)] transition hover:border-[var(--accent)] hover:text-[var(--text-strong)]"
+            >
+              + {preset.name}
+            </button>
+          ))}
+        </div>
       </div>
       {loadError && (
         <p

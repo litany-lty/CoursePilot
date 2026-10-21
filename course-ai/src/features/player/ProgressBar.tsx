@@ -5,13 +5,14 @@ import { useQuery } from "@tanstack/react-query";
 import { formatMs } from "@/lib/time";
 import { usePlayer } from "@/stores/player";
 import type { SkipRange } from "@/lib/silenceSkip";
-import type { DanmakuEntry } from "@/lib/types";
+import type { DanmakuEntry, PlaybackMark } from "@/lib/types";
 import { danmakuHeat, heatAreaPath, heatPeaks } from "@/lib/danmakuHeat";
 
 const ARROW_SEEK_STEP_MS = 5_000;
 const MIN_PAGE_SEEK_STEP_MS = 10_000;
 const MAX_PAGE_SEEK_STEP_MS = 60_000;
 const NO_DANMAKU: DanmakuEntry[] = [];
+const NO_KEY_MARKS: PlaybackMark[] = [];
 
 /**
  * 播放进度条。桌面端从控制栏剥离、常驻视频底边：3px 细线，悬停加粗。
@@ -23,12 +24,15 @@ export function ProgressBar({
   videoId,
   skipRanges,
   danmaku = NO_DANMAKU,
+  keyMarks = NO_KEY_MARKS,
   onSeek,
 }: {
   videoId: string;
   skipRanges: SkipRange[];
   /** 弹幕开着时传入；不足以成曲线（太少）时不画。 */
   danmaku?: DanmakuEntry[];
+  /** 重点句标记（赭石琥珀色圆点），悬停显示重点摘要。 */
+  keyMarks?: PlaybackMark[];
   onSeek: (ms: number) => void;
 }) {
   const { t } = useTranslation();
@@ -57,6 +61,21 @@ export function ProgressBar({
           ? chapters[chapters.length - 1]
           : null))
       : null;
+  const hoverKeyMark = useMemo(() => {
+    if (hoverPct == null || hoverMs == null || keyMarks.length === 0) return null;
+    const direct = keyMarks.find((m) => m.start_ms <= hoverMs && hoverMs <= m.end_ms);
+    if (direct) return direct;
+    let closest: PlaybackMark | null = null;
+    let closestDist = 1.25;
+    for (const m of keyMarks) {
+      const dist = Math.abs(pct(m.start_ms) - hoverPct);
+      if (dist <= closestDist) {
+        closestDist = dist;
+        closest = m;
+      }
+    }
+    return closest;
+  }, [hoverMs, hoverPct, keyMarks, safeDuration]);
   const hoverDanmakuCount =
     heat && hoverMs != null
       ? heat.counts[Math.min(heat.counts.length - 1, Math.floor(hoverMs / heat.binMs))]
@@ -166,7 +185,22 @@ export function ProgressBar({
               style={{ left: `${pct(chapter.start_ms)}%` }}
             />
           ))}
+          {/* v2 §5.4：重点句标记（赭石琥珀色圆点），悬停显示重点摘要。 */}
+          {keyMarks.map((mark) => (
+            <div
+              key={`key-${mark.segment_idx}-${mark.start_ms}`}
+              data-testid="key-mark-dot"
+              className="absolute top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--highlight-key-marker)] ring-1 ring-black/35"
+              style={{ left: `${pct(mark.start_ms)}%` }}
+            />
+          ))}
         </div>
+        {/* 播放头圆点：平时隐去保持极简，悬停或键盘聚焦时浮现，贴合 Apple QuickTime / TV+ 触感。 */}
+        <div
+          aria-hidden="true"
+          className="ca-progress-thumb pointer-events-none absolute top-1/2 z-[2] h-3 w-3 -translate-x-1/2 -translate-y-1/2 scale-75 rounded-full bg-white opacity-0 shadow-[0_1px_4px_rgb(0_0_0/0.45)] ring-2 ring-[var(--video-accent)]/60 transition-[opacity,transform] duration-150 group-hover/progress:scale-100 group-hover/progress:opacity-100 peer-focus-visible:scale-100 peer-focus-visible:opacity-100"
+          style={{ left: `${progressPercent}%` }}
+        />
         {/* 弹幕高峰：曲线顶上的小圆点，点击直接跳过去。 */}
         {peaks.map((peak) => (
           <button
@@ -180,15 +214,28 @@ export function ProgressBar({
             style={{ left: `${pct(peak.ms)}%`, top: `${-3 + (1 - peak.level) * 12}px` }}
           />
         ))}
-        {/* 悬停提示：章节名与该处弹幕数，锚在指针 x 处，边缘夹回可见范围。 */}
-        {hoverPct != null && (hoverChapter || hoverDanmakuCount > 0) && (
+        {/* 悬停提示：指针处时间点、章节名与弹幕数，锚在指针 x 处，边缘夹回可见范围。 */}
+        {hoverPct != null && hoverMs != null && (
           <div
-            className="pointer-events-none absolute -top-8 z-10 max-w-[60%] -translate-x-1/2 truncate rounded-md bg-[var(--surface-panel)] px-2 py-1 ca-t-2xs text-[var(--text-strong)] shadow-[var(--shadow-pop)] ring-1 ring-[var(--border-subtle)]"
+            className="pointer-events-none absolute -top-8 z-10 max-w-[65%] -translate-x-1/2 truncate rounded-full bg-[var(--surface-panel)] px-2.5 py-0.5 font-mono ca-t-2xs text-[var(--text-strong)] tabular-nums shadow-[var(--shadow-pop)] ring-1 ring-[var(--border-subtle)] backdrop-blur-md"
             style={{ left: `${Math.min(88, Math.max(12, hoverPct))}%` }}
           >
-            {hoverChapter && `${formatMs(hoverChapter.start_ms)} ${hoverChapter.title}`}
-            {hoverChapter && hoverDanmakuCount > 0 && " · "}
-            {hoverDanmakuCount > 0 && t("videoPlayer.danmakuCount", { count: hoverDanmakuCount })}
+            <span>{formatMs(hoverMs)}</span>
+            {hoverChapter && hoverChapter.title !== hoverKeyMark?.label && (
+              <span className="font-sans"> · {hoverChapter.title}</span>
+            )}
+            {hoverKeyMark && (
+              <span className="font-sans text-[var(--highlight-key-text)]">
+                {" · ★ "}
+                {hoverKeyMark.label || t("transcript.keyTag")}
+              </span>
+            )}
+            {hoverDanmakuCount > 0 && (
+              <span className="font-sans">
+                {" · "}
+                {t("videoPlayer.danmakuCount", { count: hoverDanmakuCount })}
+              </span>
+            )}
           </div>
         )}
         {/* 焦点环：input 透明看不见，键盘聚焦时给整条命中区一个可见轮廓。 */}

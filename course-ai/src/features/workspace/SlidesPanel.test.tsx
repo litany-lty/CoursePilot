@@ -24,6 +24,11 @@ const { mockIpc, player } = vi.hoisted(() => ({
   player: { currentMs: 0, requestSeek: vi.fn() },
 }));
 
+const { confirmMock } = vi.hoisted(() => ({ confirmMock: vi.fn() }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  confirm: confirmMock,
+  open: vi.fn(),
+}));
 vi.mock("@/lib/ipc", () => ({ ipc: mockIpc }));
 vi.mock("@/stores/player", () => {
   const usePlayer = (selector: (s: typeof player) => unknown) => selector(player);
@@ -57,6 +62,7 @@ function deferred<T>() {
 
 describe("SlidesPanel", () => {
   beforeEach(() => {
+    confirmMock.mockReset().mockResolvedValue(true);
     mockIpc.slides.list.mockReset().mockResolvedValue([]);
     mockIpc.slides.screenshots.mockReset().mockResolvedValue([]);
     mockIpc.slides.extract.mockReset();
@@ -289,6 +295,7 @@ describe("SlidesPanel", () => {
 
 describe("SlidesPanel page OCR", () => {
   beforeEach(() => {
+    confirmMock.mockReset().mockResolvedValue(true);
     mockIpc.slides.screenshots.mockReset().mockResolvedValue([]);
     mockIpc.slides.image.mockReset().mockResolvedValue(new ArrayBuffer(1));
     mockIpc.slides.ocr.mockReset();

@@ -42,13 +42,19 @@ const PlaylistImportDialog = lazy(() =>
 export function ImportVideoButton({
   courseId,
   onStartProcessing,
+  openRequest = 0,
+  onOpenRequestHandled,
 }: {
   courseId: string;
   onStartProcessing?: (video: Video) => void;
+  /** 全局导入选好目标课程后递增的请求号；变化时直接展开导入菜单。 */
+  openRequest?: number;
+  /** 已消费本次请求：父级可据此清掉一次性状态，避免下次进入课程又自动展开。 */
+  onOpenRequestHandled?: () => void;
 }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
-  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(() => openRequest > 0);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuId = useId();
@@ -56,6 +62,14 @@ export function ImportVideoButton({
   const [showPlaylist, setShowPlaylist] = useState(false);
   const [folderVideos, setFolderVideos] = useState<FolderVideo[] | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
+  // 全局导入：选好目标课程后由父级递增请求号，直接展开同一套导入菜单。
+  useEffect(() => {
+    if (openRequest > 0) {
+      setImportError(null);
+      setMenuOpen(true);
+      onOpenRequestHandled?.();
+    }
+  }, [openRequest, onOpenRequestHandled]);
   // 移动端无 yt-dlp sidecar / 无法扫描任意文件夹，隐藏「下载网络视频」「导入整个文件夹」入口。
   const mobile = isMobile();
   const invalidate = () =>
@@ -80,6 +94,10 @@ export function ImportVideoButton({
     const handleOutsideClick = (event: MouseEvent) => {
       const target = event.target;
       if (!(target instanceof Node)) return;
+      // 全局导入弹窗关闭时的那一下点击来自弹窗节点（可能尚在卸载或已脱离文档），
+      // 不能把刚展开的导入菜单立刻当成外部点击收起。
+      if (!target.isConnected) return;
+      if (target instanceof Element && target.closest('[role="dialog"]')) return;
       if (menuRef.current?.contains(target) || triggerRef.current?.contains(target)) return;
       closeMenuAndRestoreFocus();
     };
@@ -150,9 +168,10 @@ export function ImportVideoButton({
       if (!persisted) return null;
       return ipc.videos.addLocal(courseId, persisted.path, persisted.durationMs);
     },
-    onSuccess: () => {
+    onSuccess: (video) => {
       setImportError(null);
       invalidate();
+      if (video) onStartProcessing?.(video);
     },
     onError: (error) => {
       setImportError(humanizeError(error));
@@ -268,6 +287,11 @@ export function ImportVideoButton({
                   </span>
                 </button>
               </>
+            )}
+            {mobile && (
+              <p className="mt-1 border-t border-[var(--border-faint)] px-2.5 pt-2 pb-1 text-xs leading-relaxed text-[var(--text-muted)]">
+                {t("import.mobileDesktopOnlyHint")}
+              </p>
             )}
           </div>
         </>

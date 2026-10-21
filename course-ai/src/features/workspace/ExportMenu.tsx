@@ -180,6 +180,7 @@ export function ExportMenu({
           aria-expanded={directShare ? undefined : open}
           aria-controls={!directShare && open ? menuId : undefined}
           aria-busy={busy}
+          className="h-7 shrink-0 gap-1.5 px-2.5 text-xs font-medium text-[var(--text-normal)]"
         >
           {directShare ? (
             <Share2 className="h-3.5 w-3.5" />

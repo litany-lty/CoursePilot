@@ -8,7 +8,7 @@ import { ErrorNote } from "@/ui/ErrorNote";
 import { ipc } from "@/lib/ipc";
 import type { ProbeResult, Video } from "@/lib/types";
 import { Modal } from "@/ui/dialog";
-import { isBilibiliUrl } from "@/lib/sourceUrl";
+import { isBilibiliUrl, isValidHttpUrl } from "@/lib/sourceUrl";
 
 type Step = "url" | "cookie" | "probing" | "confirm";
 type ImportRequest = {
@@ -45,6 +45,7 @@ export function BilibiliImportDialog({
   // 本次导入是否对字幕做 AI 纠错；探测成功后用全局设置初始化为默认值。
   const [autocorrect, setAutocorrect] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [formatError, setFormatError] = useState<string | null>(null);
   const [preparing, setPreparing] = useState(false);
   // cookie 步骤是「首次缺失」还是「登录态失效需重导」，用于切换引导文案。
   const [cookieReason, setCookieReason] = useState<"missing" | "expired">(
@@ -57,6 +58,7 @@ export function BilibiliImportDialog({
 
   const runProbe = async () => {
     setError(null);
+    setFormatError(null);
     setStep("probing");
     try {
       const r = await ipc.tools.probeBilibili(url.trim());
@@ -81,7 +83,14 @@ export function BilibiliImportDialog({
         setCookieReason("expired");
         setStep("cookie");
       } else {
-        setError(msg);
+        // 探测阶段失败不能被 errors.ts 的 yt-dlp 兜底误报成「下载失败」。
+        const probeMsg = /yt-dlp|download|下载|extractor|unsupported url|unable to/i.test(msg)
+          ? t(
+              "bilibiliImport.probeFailed",
+              "无法读取该视频信息，请检查链接是否可访问或是否需要登录",
+            )
+          : msg;
+        setError(probeMsg);
         setStep("url");
       }
     }
@@ -90,6 +99,7 @@ export function BilibiliImportDialog({
   const pickCookie = async () => {
     if (preparing) return;
     setError(null);
+    setFormatError(null);
     setPreparing(true);
     try {
       const file = await open({
@@ -111,6 +121,13 @@ export function BilibiliImportDialog({
   const startUrl = async () => {
     if (preparing) return;
     setError(null);
+    if (!isValidHttpUrl(url)) {
+      setFormatError(
+        t("bilibiliImport.invalidUrl", "请输入完整的视频链接，例如 https://…"),
+      );
+      return;
+    }
+    setFormatError(null);
     setPreparing(true);
     try {
       // 只有确实导入了 cookies.txt（文件存在且非空）才放行；否则先引导导入，
@@ -187,8 +204,12 @@ export function BilibiliImportDialog({
             className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--surface-input)] px-3 py-2 text-sm outline-none focus:border-[var(--focus-ring)]"
             placeholder={t("bilibiliImport.linkPlaceholder")}
             value={url}
-            onChange={(e) => setUrl(e.target.value)}
+            onChange={(e) => {
+              setUrl(e.target.value);
+              if (formatError) setFormatError(null);
+            }}
           />
+          {formatError && <ErrorNote error={formatError} />}
           {error && <ErrorNote error={error} onRetry={() => void startUrl()} />}
           <div className="flex flex-wrap justify-end gap-2">
             <Button

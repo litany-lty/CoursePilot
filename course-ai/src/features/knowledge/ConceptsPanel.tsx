@@ -6,12 +6,12 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
-  type CSSProperties,
   type ReactNode,
 } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { qk } from "@/lib/queryKeys";
 import { useTranslation } from "react-i18next";
+import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
 import {
@@ -239,8 +239,6 @@ function filterGroups(groups: CourseKnowledgeGroup[], query: string): IndexedGro
 }
 
 const SOURCE_PREVIEW_LIMIT = 3;
-/** 主题色板尺寸，与 globals.css 里的 --topic-0..N 一一对应。 */
-const TOPIC_COLOR_COUNT = 6;
 /** 搜索命中的概念自动展开的上限：宽泛词命中一大片时不展开，避免一次性渲染几十个 markdown 详情区。 */
 const SEARCH_AUTO_EXPAND_LIMIT = 8;
 
@@ -488,6 +486,28 @@ export function ConceptsPanel({
     );
   }
 
+  async function requestReanalyze() {
+    const ok = await confirmDialog(t("concepts.reanalyzeConfirm"), {
+      title: t("concepts.reanalyzeConfirmTitle"),
+      kind: "warning",
+      okLabel: t("concepts.reanalyzeConfirmAction"),
+      cancelLabel: t("concepts.cancelAnalysis"),
+    });
+    if (!ok) return;
+    startAnalyze();
+  }
+
+  async function requestUpdateSummary() {
+    const ok = await confirmDialog(t("concepts.updateSummaryConfirm"), {
+      title: t("concepts.updateSummaryConfirmTitle"),
+      kind: "warning",
+      okLabel: t("concepts.updateSummaryConfirmAction"),
+      cancelLabel: t("concepts.cancelAnalysis"),
+    });
+    if (!ok) return;
+    startSummarize();
+  }
+
   function startAnalyze() {
     if (
       analyzePending ||
@@ -708,7 +728,7 @@ export function ConceptsPanel({
               type="button"
               variant="outline"
               size="sm"
-              onClick={startAnalyze}
+              onClick={() => void requestReanalyze()}
               disabled={busy}
               aria-label={analyzePending ? t("concepts.reanalyzing") : t("concepts.reanalyze")}
               title={analyzePending ? t("concepts.reanalyzing") : t("concepts.reanalyze")}
@@ -859,7 +879,7 @@ export function ConceptsPanel({
                             type="button"
                             variant="outline"
                             size="sm"
-                            onClick={startSummarize}
+                            onClick={() => void requestUpdateSummary()}
                             disabled={busy}
                             className="ca-touch-44 mt-1.5 gap-1.5 border-[var(--status-warn)]/50 text-[var(--status-warn)] hover:bg-[var(--status-warn-bg)]"
                           >
@@ -1016,22 +1036,26 @@ export function ConceptsPanel({
                   aria-label={t("concepts.topicNav")}
                   className="flex gap-2 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                 >
-                  {groups.map(({ group, colorIndex }, index) => (
-                    <button
-                      key={`${index}-${group.title}`}
-                      type="button"
-                      onClick={() => scrollToTopic(index)}
-                      className="inline-flex flex-none items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 py-1.5 text-xs font-medium text-[var(--text-normal)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-strong)]"
-                    >
-                      <span
-                        aria-hidden="true"
-                        className="h-1.5 w-1.5 rounded-full"
-                        style={{ background: `var(--topic-${colorIndex % TOPIC_COLOR_COUNT})` }}
-                      />
-                      <span className="max-w-36 truncate">{group.title}</span>
-                      <span className="tabular-nums text-[var(--text-faint)]">{group.concepts.length}</span>
-                    </button>
-                  ))}
+                  {groups.map(({ group }, index) => {
+                    const groupHasDue = group.concepts.some((c) => (dueCountByConcept.get(c.id) ?? 0) > 0);
+                    return (
+                      <button
+                        key={`${index}-${group.title}`}
+                        type="button"
+                        onClick={() => scrollToTopic(index)}
+                        className="inline-flex flex-none items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 py-1.5 text-xs font-medium text-[var(--text-normal)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-strong)]"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            groupHasDue ? "bg-[var(--accent-text)]" : "bg-[var(--text-muted)]"
+                          }`}
+                        />
+                        <span className="max-w-36 truncate">{group.title}</span>
+                        <span className="tabular-nums text-[var(--text-faint)]">{group.concepts.length}</span>
+                      </button>
+                    );
+                  })}
                 </nav>
               )}
 
@@ -1042,14 +1066,15 @@ export function ConceptsPanel({
               ) : (
                 <div className="space-y-7">
                   {/* 主题标题由模型生成，可能重复；key 与 DOM id 用序号，避免同名主题互相顶掉。
-                      主题色按原始序号轮换（--topic-color），标题色点、行左色条、锚点 chip 同源。 */}
-                  {groups.map(({ group, colorIndex }, index) => (
+                      默认使用安静单色点，含到期复习或展开态使用矿石青定位。 */}
+                  {groups.map(({ group }, index) => {
+                    const groupHasDue = group.concepts.some((c) => (dueCountByConcept.get(c.id) ?? 0) > 0);
+                    return (
                     <section
                       key={`${index}-${group.title}`}
                       id={`topic-section-${index}`}
                       aria-labelledby={`knowledge-topic-${index}`}
                       className="scroll-mt-4"
-                      style={{ "--topic-color": `var(--topic-${colorIndex % TOPIC_COLOR_COUNT})` } as CSSProperties}
                     >
                       <div className="mb-2 flex items-start justify-between gap-3">
                         <div className="min-w-0">
@@ -1057,7 +1082,12 @@ export function ConceptsPanel({
                             id={`knowledge-topic-${index}`}
                             className="flex items-center gap-2 text-sm font-semibold text-[var(--text-strong)]"
                           >
-                            <span aria-hidden="true" className="h-2 w-2 flex-none rounded-full bg-[var(--topic-color)]" />
+                            <span
+                              aria-hidden="true"
+                              className={`h-2 w-2 flex-none rounded-full ${
+                                groupHasDue ? "bg-[var(--accent-text)]" : "bg-[var(--text-muted)]"
+                              }`}
+                            />
                             {highlightQuery(group.title, query)}
                           </h2>
                           {group.summary && (
@@ -1071,7 +1101,7 @@ export function ConceptsPanel({
                         </span>
                       </div>
 
-                      <ul className="overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] divide-y divide-[var(--border-subtle)]">
+                      <ul className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] divide-y divide-[var(--border-subtle)]">
                         {group.concepts.map((concept) => {
                           const isExpanded = expanded.has(concept.id);
                           const due = dueCountByConcept.get(concept.id) ?? 0;
@@ -1079,7 +1109,11 @@ export function ConceptsPanel({
                           return (
                             <li
                               key={concept.id}
-                              className="shadow-[inset_3px_0_0_0_var(--topic-color)]"
+                              className={
+                                isExpanded || due > 0
+                                  ? "shadow-[inset_2.5px_0_0_0_var(--accent-text)]"
+                                  : ""
+                              }
                             >
                               <div className="flex min-w-0 items-stretch gap-1 pr-2">
                                 <button
@@ -1194,7 +1228,8 @@ export function ConceptsPanel({
                         })}
                       </ul>
                     </section>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
               <p className="sr-only">{t("concepts.sourceCount", { count: sourceCount })}</p>

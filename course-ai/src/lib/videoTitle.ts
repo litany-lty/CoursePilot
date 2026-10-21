@@ -34,3 +34,26 @@ function stripFileProviderSuffix(title: string) {
 export function displayTitle(title: string): string {
   return stripFileProviderSuffix(decodeTitle(title)).replace(VIDEO_EXT_RE, "");
 }
+
+/**
+ * 拆分标题前导集数编号（如 "04、第三课..." -> { indexLabel: "04", cleanTitle: "第三课..." }），
+ * 解决列表视图左侧序号列与标题自带编号打架（如左列 "02" 右侧 "04、第三课"）的问题（#05）。
+ */
+export function splitLeadingEpisodeNumber(
+  rawTitle: string,
+  fallbackIndex: number,
+): { indexLabel: string; cleanTitle: string } {
+  const full = displayTitle(rawTitle);
+  const match = full.match(/^(\d{1,3})\s*[、.．_\-—:：]\s*(.+)$/);
+  if (match && match[2].trim()) {
+    return {
+      indexLabel: match[1].padStart(2, "0"),
+      cleanTitle: match[2].trim(),
+    };
+  }
+  return {
+    indexLabel: String(fallbackIndex + 1).padStart(2, "0"),
+    cleanTitle: full,
+  };
+}
+

@@ -1,8 +1,8 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { queries } from "@/lib/queries";
 import { qk } from "@/lib/queryKeys";
 import { useTranslation } from "react-i18next";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Brain, Check, CheckCircle2, CircleHelp, RotateCcw, XCircle } from "lucide-react";
 import { ipc } from "@/lib/ipc";
 import { formatMs } from "@/lib/time";
@@ -64,6 +64,49 @@ function sanitizeQuestion(raw: unknown): QuizQuestion | null {
 /** 自评结果：对 / 错 / 跳过（可改判）。 */
 type SelfRating = "correct" | "wrong" | "skip";
 
+function matchesOptionAnswer(target: string, optText: string, optLetter: string): boolean {
+  const normTarget = target.trim();
+  const normOpt = optText.trim();
+  if (!normTarget) return false;
+  return (
+    normTarget === normOpt ||
+    normTarget.toUpperCase() === optLetter ||
+    normTarget.startsWith(`${optLetter}.`) ||
+    normTarget.startsWith(`${optLetter}、`) ||
+    normOpt.startsWith(`${normTarget}.`) ||
+    normOpt.startsWith(`${normTarget}、`)
+  );
+}
+
+function isCorrectOption(q: QuizQuestion, opt: string, optIndex: number): boolean {
+  const letter = String.fromCharCode(65 + optIndex);
+  if (typeof q.answer === "string") {
+    return matchesOptionAnswer(q.answer, opt, letter);
+  }
+  if (Array.isArray(q.answer)) {
+    return q.answer.some((ans) => matchesOptionAnswer(ans, opt, letter));
+  }
+  return false;
+}
+
+interface QuizSessionCache {
+  raw: string;
+  revealed: Record<number, boolean>;
+  ratings: Record<number, SelfRating>;
+  selectedByQuestion: Record<number, number[]>;
+}
+
+const quizSessionByClient = new WeakMap<QueryClient, Map<string, QuizSessionCache>>();
+
+function getQuizSessionMap(client: QueryClient): Map<string, QuizSessionCache> {
+  let map = quizSessionByClient.get(client);
+  if (!map) {
+    map = new Map();
+    quizSessionByClient.set(client, map);
+  }
+  return map;
+}
+
 export function QuizPanel({ videoId }: { videoId: string }) {
   const { t } = useTranslation();
   const requestSeek = usePlayer((s) => s.requestSeek);
@@ -75,27 +118,62 @@ export function QuizPanel({ videoId }: { videoId: string }) {
     error,
     refetch,
   } = useQuery(queries.quiz(videoId));
+  const cachedSession =
+    typeof raw === "string" ? getQuizSessionMap(queryClient).get(videoId) : undefined;
+  const validCache = cachedSession && cachedSession.raw === raw ? cachedSession : undefined;
+
   const [revealedState, setRevealedState] = useState<{
     videoId: string;
     raw: string | null | undefined;
     values: Record<number, boolean>;
-  }>({ videoId, raw, values: {} });
-  // 题库版本一变，本次 render 就使用空状态。不能等 useEffect，后者会让新题先带着
-  // 旧下标的答案画出一帧，再于绘制后收起来。
+  }>(() => ({
+    videoId,
+    raw,
+    values: validCache?.revealed ?? {},
+  }));
+  // 题库版本一变，本次 render 就使用空状态（若同版本有会话缓存则恢复）。
   const revealed =
     revealedState.videoId === videoId && revealedState.raw === raw
       ? revealedState.values
-      : {};
+      : (validCache?.revealed ?? {});
   // 每题自评（也随题库版本重置）。correct 数累积成小结。
   const [ratingsState, setRatingsState] = useState<{
     videoId: string;
     raw: string | null | undefined;
     values: Record<number, SelfRating>;
-  }>({ videoId, raw, values: {} });
+  }>(() => ({
+    videoId,
+    raw,
+    values: validCache?.ratings ?? {},
+  }));
   const ratings =
     ratingsState.videoId === videoId && ratingsState.raw === raw
       ? ratingsState.values
-      : {};
+      : (validCache?.ratings ?? {});
+  // 交互式选项选择状态（随题库版本重置）。
+  const [selectedState, setSelectedState] = useState<{
+    videoId: string;
+    raw: string | null | undefined;
+    values: Record<number, number[]>;
+  }>(() => ({
+    videoId,
+    raw,
+    values: validCache?.selectedByQuestion ?? {},
+  }));
+  const selectedByQuestion =
+    selectedState.videoId === videoId && selectedState.raw === raw
+      ? selectedState.values
+      : (validCache?.selectedByQuestion ?? {});
+
+  useEffect(() => {
+    if (typeof raw !== "string") return;
+    getQuizSessionMap(queryClient).set(videoId, {
+      raw,
+      revealed,
+      ratings,
+      selectedByQuestion,
+    });
+  }, [queryClient, videoId, raw, revealed, ratings, selectedByQuestion]);
 
   // 把这套题加入每日间隔重复复习。
   const addToReview = useMutation({
@@ -122,6 +200,30 @@ export function QuizPanel({ videoId }: { videoId: string }) {
     }
   }, [raw]);
 
+  const wrongQuestions = useMemo(
+    () => questions.filter((_q, i) => ratings[i] === "wrong"),
+    [questions, ratings],
+  );
+
+  // 仅将答错的题目定向加入间隔复习。
+  const addWrongToReview = useMutation({
+    mutationFn: async () => {
+      if (typeof ipc.srs.addCard === "function" && wrongQuestions.length > 0) {
+        await Promise.all(
+          wrongQuestions.map((q) => {
+            const ans = answerText(q.answer, t);
+            const back = q.explanation?.trim() ? `${ans}\n${q.explanation.trim()}` : ans;
+            return ipc.srs.addCard(videoId, "quiz", q.stem, back, q.ref_ms ?? null);
+          }),
+        );
+        return wrongQuestions.length;
+      }
+      return ipc.srs.generate(videoId);
+    },
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: qk.srs.countDue() }),
+  });
+
   // 小结：全部自评过后出现「答对 x/y」。重置自评可重来。
   const ratedCount = Object.keys(ratings).length;
   const correctCount = questions.reduce(
@@ -135,14 +237,86 @@ export function QuizPanel({ videoId }: { videoId: string }) {
       videoId,
       raw,
       values: {
-        ...(current.videoId === videoId && current.raw === raw ? current.values : {}),
+        ...(current.videoId === videoId && current.raw === raw ? current.values : ratings),
         [index]: value,
       },
     }));
   }
 
+  function revealQuestion(index: number, nextRevealed: boolean) {
+    setRevealedState((current) => {
+      const values =
+        current.videoId === videoId && current.raw === raw
+          ? current.values
+          : revealed;
+      return {
+        videoId,
+        raw,
+        values: { ...values, [index]: nextRevealed },
+      };
+    });
+  }
+
+  function selectOption(qIndex: number, optIndex: number, q: QuizQuestion) {
+    if (q.type === "multi") {
+      setSelectedState((current) => {
+        const values =
+          current.videoId === videoId && current.raw === raw ? current.values : selectedByQuestion;
+        const prev = values[qIndex] ?? [];
+        const next = prev.includes(optIndex)
+          ? prev.filter((item) => item !== optIndex)
+          : [...prev, optIndex];
+        return {
+          videoId,
+          raw,
+          values: { ...values, [qIndex]: next },
+        };
+      });
+      return;
+    }
+
+    // 单选题：点选选项即揭晓答案并自动判分（对标 YouLearn / RemNote 主动回忆流）。
+    setSelectedState((current) => {
+      const values =
+        current.videoId === videoId && current.raw === raw ? current.values : selectedByQuestion;
+      return {
+        videoId,
+        raw,
+        values: { ...values, [qIndex]: [optIndex] },
+      };
+    });
+    const opt = q.options?.[optIndex] ?? "";
+    const correct = isCorrectOption(q, opt, optIndex);
+    revealQuestion(qIndex, true);
+    rate(qIndex, correct ? "correct" : "wrong");
+  }
+
+  function submitMultiChoice(qIndex: number, q: QuizQuestion) {
+    const chosen = selectedByQuestion[qIndex] ?? [];
+    const options = q.options ?? [];
+    const correctIndices = options
+      .map((opt, idx) => (isCorrectOption(q, opt, idx) ? idx : -1))
+      .filter((idx) => idx >= 0);
+    const isAllCorrect =
+      chosen.length > 0 &&
+      chosen.length === correctIndices.length &&
+      chosen.every((idx) => correctIndices.includes(idx));
+    revealQuestion(qIndex, true);
+    rate(qIndex, isAllCorrect ? "correct" : "wrong");
+  }
+
   function clearRatings() {
+    if (typeof raw === "string") {
+      getQuizSessionMap(queryClient).set(videoId, {
+        raw,
+        revealed: {},
+        ratings: {},
+        selectedByQuestion: {},
+      });
+    }
     setRatingsState({ videoId, raw, values: {} });
+    setSelectedState({ videoId, raw, values: {} });
+    setRevealedState({ videoId, raw, values: {} });
   }
 
   // 加载中和空题库原先共用外壳：右下角「生成」按钮在最需要的空状态下也存在。
@@ -218,6 +392,13 @@ export function QuizPanel({ videoId }: { videoId: string }) {
                   </>
                 )}
               </Button>
+              <PanelActions
+                inline
+                onRegenerate={generate.start}
+                regenerating={generate.isPending}
+                hasContent={questions.length > 0}
+                stale={stale.has("quiz")}
+              />
             </div>
 
             {allRated && (
@@ -230,20 +411,47 @@ export function QuizPanel({ videoId }: { videoId: string }) {
                   {t("quiz.summaryDetail", { correct: correctCount, total: questions.length })}
                 </p>
                 {correctCount < questions.length && (
-                  <button
-                    type="button"
-                    onClick={clearRatings}
-                    className="ca-touch-44 mt-2 inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    {t("quiz.retrySelfReview")}
-                  </button>
+                  <div className="mt-2 flex flex-wrap items-center gap-3">
+                    {wrongQuestions.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => addWrongToReview.mutate()}
+                        disabled={addWrongToReview.isPending}
+                        className="ca-touch-44 inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-panel)] px-2.5 py-1 text-xs font-medium text-[var(--text-strong)] transition hover:bg-[var(--surface-card-hover)]"
+                      >
+                        {addWrongToReview.isSuccess ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
+                            {t("quiz.addedWrongToReview", { defaultValue: "错题已加入复习" })}
+                          </>
+                        ) : (
+                          <>
+                            <Brain className="h-3.5 w-3.5 text-primary" />
+                            {t("quiz.addWrongToReview", {
+                              count: wrongQuestions.length,
+                              defaultValue: `仅将错题加入复习 (${wrongQuestions.length})`,
+                            })}
+                          </>
+                        )}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={clearRatings}
+                      className="ca-touch-44 inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      {t("quiz.retrySelfReview")}
+                    </button>
+                  </div>
                 )}
               </div>
             )}
 
             {questions.map((q, i) => {
               const rating = ratings[i];
+              const selectedIdxs = selectedByQuestion[i] ?? [];
+              const isRevealed = Boolean(revealed[i]);
               return (
                 <div
                   key={i}
@@ -260,35 +468,66 @@ export function QuizPanel({ videoId }: { videoId: string }) {
                     <MathText text={q.stem} />
                   </div>
                   {q.options && (
-                    <ul className="mb-2 space-y-1 text-sm text-[var(--text-normal)]">
-                      {q.options.map((opt, j) => (
-                        <li key={j}>
-                          {String.fromCharCode(65 + j)}. <MathText text={opt} />
-                        </li>
-                      ))}
+                    <ul className="mb-2 space-y-1.5 text-sm text-[var(--text-normal)]">
+                      {q.options.map((opt, j) => {
+                        const isSelected = selectedIdxs.includes(j);
+                        const optionCorrect = isCorrectOption(q, opt, j);
+                        let optionStyle =
+                          "border-[var(--border-subtle)] bg-transparent text-[var(--text-normal)] hover:bg-[var(--surface-card-hover)]";
+                        if (isRevealed && selectedIdxs.length > 0) {
+                          if (optionCorrect) {
+                            optionStyle =
+                              "border-[var(--status-ok)]/60 bg-[var(--status-ok)]/15 text-[var(--status-ok)] font-medium";
+                          } else if (isSelected) {
+                            optionStyle =
+                              "border-[var(--status-err)]/60 bg-[var(--status-err)]/15 text-[var(--status-err)]";
+                          }
+                        } else if (isSelected) {
+                          optionStyle =
+                            "border-primary/60 bg-[var(--accent-weak)] text-[var(--accent-text)] font-medium";
+                        }
+                        return (
+                          <li key={j}>
+                            <button
+                              type="button"
+                              aria-pressed={isSelected}
+                              onClick={() => selectOption(i, j, q)}
+                              className={`ca-touch-44 flex w-full items-start gap-2 rounded-md border px-2.5 py-1.5 text-left transition-colors ${optionStyle}`}
+                            >
+                              <span className="flex-none font-medium">
+                                {String.fromCharCode(65 + j)}.
+                              </span>
+                              <span className="min-w-0 flex-1">
+                                <MathText text={opt} />
+                              </span>
+                            </button>
+                          </li>
+                        );
+                      })}
                     </ul>
                   )}
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    {q.type === "multi" && selectedIdxs.length > 0 && !isRevealed && (
+                      <button
+                        type="button"
+                        onClick={() => submitMultiChoice(i, q)}
+                        className="ca-touch-44 inline-flex items-center rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-white transition hover:opacity-90"
+                      >
+                        {t("quiz.submitAnswer", { defaultValue: "确认答案" })}
+                      </button>
+                    )}
                     <button
                       className="ca-touch-44 inline-flex items-center text-xs text-primary hover:underline"
-                      onClick={() =>
-                        setRevealedState((current) => {
-                          const values =
-                            current.videoId === videoId && current.raw === raw
-                              ? current.values
-                              : {};
-                          return {
-                            videoId,
-                            raw,
-                            values: { ...values, [i]: !values[i] },
-                          };
-                        })
-                      }
+                      onClick={() => revealQuestion(i, !isRevealed)}
                     >
-                      {revealed[i] ? t("quiz.hideAnswer") : t("quiz.showAnswer")}
+                      {isRevealed ? t("quiz.hideAnswer") : t("quiz.showAnswer")}
                     </button>
-                    {/* 自评：对/错/跳过。选中态有底色，可随时改判。 */}
-                    <span className="ml-auto flex items-center gap-1">
+                    {/* 自评：对/错/跳过。未作答/未揭晓答案前退居次要视觉层级，揭晓或已评后完整显影。 */}
+                    <span
+                      className={`ml-auto flex items-center gap-1 transition-opacity ${
+                        isRevealed || rating != null ? "opacity-100" : "opacity-55 hover:opacity-100"
+                      }`}
+                    >
                       {(
                         [
                           ["correct", t("quiz.selfCorrect"), CheckCircle2],
@@ -317,7 +556,7 @@ export function QuizPanel({ videoId }: { videoId: string }) {
                       ))}
                     </span>
                   </div>
-                  {revealed[i] && (
+                  {isRevealed && (
                     <div className="mt-2 space-y-1 text-sm">
                       {/* 答案色走主题 token：深浅主题对比都达标，不硬编码 tailwind 绿。 */}
                       <div className="text-[var(--status-ok)]">
@@ -345,11 +584,11 @@ export function QuizPanel({ videoId }: { videoId: string }) {
           </>
         )}
       </div>
-      {!isError && (
+      {!isError && questions.length === 0 && (
         <PanelActions
           onRegenerate={generate.start}
           regenerating={generate.isPending}
-          hasContent={questions.length > 0}
+          hasContent={false}
           stale={stale.has("quiz")}
         />
       )}

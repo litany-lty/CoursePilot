@@ -165,7 +165,7 @@ describe("CourseChatPanel", () => {
     second.unmount();
     await act(async () => finish?.());
     await waitFor(() =>
-      expect(localStorage.getItem("course-ai-course-chat:c1")).toContain("最终完成"),
+      expect(localStorage.getItem("quick-learning-course-chat:c1")).toContain("最终完成"),
     );
     renderPanel("c1", queryClient);
 
@@ -217,7 +217,7 @@ describe("CourseChatPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
 
     await waitFor(() =>
-      expect(localStorage.getItem("course-ai-course-chat:c1")).toContain("重试后的答案"),
+      expect(localStorage.getItem("quick-learning-course-chat:c1")).toContain("重试后的答案"),
     );
     await waitFor(() =>
       expect(screen.getByRole("log", { name: "课程问答记录" })).toHaveAttribute(
@@ -279,7 +279,7 @@ describe("CourseChatPanel", () => {
 
   it("keeps the sources with the answer in history", async () => {
     localStorage.setItem(
-      "course-ai-course-chat:c1",
+      "quick-learning-course-chat:c1",
       JSON.stringify([
         {
           id: "t1",

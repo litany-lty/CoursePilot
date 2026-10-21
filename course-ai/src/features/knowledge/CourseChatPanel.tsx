@@ -183,7 +183,7 @@ function subscribeCourseStream(courseId: string, listener: () => void) {
 const CHAT_HISTORY_LIMIT = 6;
 
 function historyKey(courseId: string) {
-  return `course-ai-course-chat:${courseId}`;
+  return `quick-learning-course-chat:${courseId}`;
 }
 
 function readHistory(courseId: string): ChatTurn[] {

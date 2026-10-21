@@ -102,6 +102,7 @@ pub async fn create_course(db: &Db, name: String, root_path: String) -> AppResul
         .bind(now)
         .execute(&db.pool)
         .await?;
+    crate::source_access::save_bookmark_for_course(db, &id, &root_path).await;
     Ok(Course {
         id,
         name: name.to_string(),
@@ -316,16 +317,19 @@ pub async fn relink_course_root(
     }
 
     let mut relinked = 0usize;
+    let mut relinked_pairs = Vec::new();
     let mut ambiguous = Vec::new();
     let mut missing = Vec::new();
     for (id, outcome) in &outcomes {
         match outcome {
             MatchOutcome::Relinked(path) => {
+                let path_str = path.to_string_lossy().to_string();
                 sqlx::query("UPDATE videos SET file_path=? WHERE id=?")
-                    .bind(path.to_string_lossy().to_string())
+                    .bind(&path_str)
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;
+                relinked_pairs.push((id.clone(), path_str));
                 relinked += 1;
             }
             MatchOutcome::Ambiguous => {
@@ -337,6 +341,10 @@ pub async fn relink_course_root(
         }
     }
     tx.commit().await?;
+    crate::source_access::save_bookmark_for_course(db, course_id, &new_root).await;
+    for (id, path_str) in &relinked_pairs {
+        crate::source_access::clear_blocked_for_video(db, id, path_str).await;
+    }
 
     Ok(RelinkResult {
         total: outcomes.len(),
@@ -353,6 +361,55 @@ pub async fn cmd_relink_course_root(
     new_root: String,
 ) -> AppResult<RelinkResult> {
     relink_course_root(&state.db, &course_id, new_root).await
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct CourseOverviewVideo {
+    pub id: String,
+    pub course_id: String,
+    pub title: String,
+    pub order_index: i64,
+    pub duration_ms: Option<i64>,
+    pub position_ms: Option<i64>,
+    pub last_studied_at: Option<i64>,
+}
+
+/// 首页课程概览的轻量聚合查询：一次 SQL 取回所有未删除课程下的视频摘要与播放进度，
+/// 避免首页为每门课分别发起完整的 `cmd_list_videos`（含任务表与字幕表关联）。
+pub async fn course_overview_videos(db: &Db) -> AppResult<Vec<CourseOverviewVideo>> {
+    Ok(sqlx::query_as::<_, CourseOverviewVideo>(
+        "SELECT v.id,
+                v.course_id,
+                v.title,
+                v.order_index,
+                COALESCE(
+                  p.duration_ms,
+                  v.duration_ms,
+                  (SELECT MAX(t.end_ms) FROM transcripts t WHERE t.video_id = v.id)
+                ) AS duration_ms,
+                p.position_ms,
+                NULLIF(
+                  MAX(
+                    COALESCE(p.updated_at, 0),
+                    COALESCE((SELECT MAX(e.ts) FROM study_events e WHERE e.video_id = v.id AND e.kind = 'watch'), 0)
+                  ),
+                  0
+                ) AS last_studied_at
+         FROM videos v
+         JOIN courses c ON c.id = v.course_id AND c.deleted_at IS NULL
+         LEFT JOIN video_progress p ON p.video_id = v.id
+         WHERE v.deleted_at IS NULL
+         ORDER BY v.course_id, v.order_index ASC, v.created_at ASC, v.id ASC",
+    )
+    .fetch_all(&db.pool)
+    .await?)
+}
+
+#[tauri::command]
+pub async fn cmd_course_overview(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<CourseOverviewVideo>> {
+    course_overview_videos(&state.db).await
 }
 
 #[tauri::command]
@@ -375,13 +432,18 @@ pub async fn cmd_delete_course(
     state: State<'_, AppState>,
     id: String,
 ) -> AppResult<()> {
+    use tauri::Manager;
     let video_ids: Vec<String> =
         sqlx::query_scalar("SELECT id FROM videos WHERE course_id=? AND deleted_at IS NULL")
             .bind(&id)
             .fetch_all(&state.db.pool)
             .await?;
+    let media = app.try_state::<crate::media_server::MediaServer>();
     for video_id in video_ids {
         crate::pipeline::cancel_processing(&app, &video_id).await?;
+        if let Some(ref media) = media {
+            media.unregister(&video_id);
+        }
     }
     delete_course(&state.db, id).await
 }

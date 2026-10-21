@@ -12,158 +12,296 @@
   /* 圆角单一刻度：让 Tailwind 的 rounded-md/lg/xl 对齐设计 token --r-sm/md/lg。
      比默认偏大一档，走「更软、更圆润」的系统观感，全局只此一套尺度（含 .ca-* 壳层）。
      极小元素(开关内圈等)仍可用 rounded-sm。 */
-  --radius-sm: 8px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
-  --radius-xl: 20px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
 }
 
-/* 浅色（默认）：苹果式分层灰阶——chrome 用略暖的系统灰，内容层回到纯白，
-   靠「相邻层明度差 + 柔和投影」分层，App 刻意少用 1px 硬描边。 */
+/* 浅色（默认）：「东方书房 · 澄心宣暖白（#f6f4ee）」专色专用色板 ——
+   澄心宣主画布、素笺白阅读纸面、苍松黛墨主印章、天青汝瓷定位、赭石流金重点、暮山紫烟 AI 伴读与四雅书衣色。 */
 :root {
   color-scheme: light;
 
   /* 全局唯一字体栈：body 与 .ca-app 共用,避免挂到 body 的浮层回退到未加载的 Inter。 */
-  --font-app: -apple-system, BlinkMacSystemFont, "PingFang SC",
+  --font-app: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
     "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
 
-  --surface-app: #f5f5f7;
-  --surface-rail: #fcfcfd;
-  --surface-sidebar: #fcfcfd;
-  --surface-panel: #ffffff;
-  --surface-header: #ffffff;
-  --surface-card: #ffffff;
-  --surface-card-hover: #f2f2f5;
-  --surface-card-active: #eff3fc;
-  --surface-input: #fcfcfd;
-  /* 视频舞台的信箱留白：浅色主题用纯白，深色主题用纯黑（见深色块）。 */
-  --surface-stage: #ffffff;
-  /* 舞台上方的通知/手势提示：永远压在产品画面上，深浅主题都走近黑 scrim，
-     与网站本身的灰阶分离（--surface-stage 在浅色下是白的，不能拿来做徽标底）。 */
-  --surface-stage-overlay: rgb(0 0 0 / 0.72);
-  --surface-stage-scrim: rgb(0 0 0 / 0.2);
-  --surface-titlebar: linear-gradient(#fdfdfe, #f3f3f5);
+  --surface-app: #efece4;
+  --surface-rail: rgb(252 251 248 / 0.72);
+  --surface-sidebar: rgb(252 251 248 / 0.72);
+  --surface-panel: #fdfcf9;
+  --surface-header: rgb(250 248 243 / 0.72);
+  --surface-card: #fdfcf9;
+  --surface-card-hover: #e8e4da;
+  --surface-card-active: #dcece6;
+  --surface-input: #fdfcf9;
+  --surface-dialog: #fdfcf9;
+  /* 视频舞台与控制栏恒定端砚乌木黑（#141513），不随亮色模式漂白。 */
+  --surface-stage: #141513;
+  --surface-stage-overlay: rgb(20 21 19 / 0.86);
+  --surface-stage-scrim: rgb(20 21 19 / 0.24);
+  --surface-titlebar: #efece4;
 
-  /* 发丝线（hairline）整体调柔：能靠明度/投影分层的地方不再依赖重描边。 */
-  --border-subtle: #e3e4e8;
-  --border-faint: #ebedf0;
-  /* hover 等需要比 subtle 更清晰的强调边框；深浅主题各自定义，别写死浅色灰。 */
-  --border-strong: #d4d7dd;
-  --border-control: #848a94;
-  --border-titlebar: rgb(0 0 0 / 0.06);
+  /* Apple Music 级高透毛玻璃层级：黄金透光率 + 48px 高饱和模糊 + 镜面高光内缘 */
+  --glass-nav-bg: rgb(253 252 249 / 0.66);
+  --glass-toolbar-bg: rgb(252 251 248 / 0.7);
+  --glass-panel-bg: rgb(255 255 255 / 0.82);
+  --glass-reading-mask: rgb(253 252 249 / 0.88);
+  --glass-border-outer: rgb(24 32 28 / 0.09);
+  --glass-highlight-inner:
+    inset 0 1.5px 0 0 rgb(255 255 255 / 0.98),
+    inset 1px 0 0 0 rgb(255 255 255 / 0.82),
+    0 0 0 0.5px rgb(24 32 28 / 0.08);
+  --glass-blur-nav: blur(48px) saturate(2.2);
+  --glass-blur-panel: blur(40px) saturate(2.05);
+  --ambient-1: rgb(42 128 110 / 0.14);
+  --ambient-2: rgb(224 138 56 / 0.1);
+  --ambient-3: rgb(112 84 148 / 0.08);
+  --backdrop-scrim: transparent;
 
-  --text-strong: #1c1e24;
-  --text-normal: #565b66;
-  --text-muted: #6b7280;
-  /* 抬到约 4.5:1（白底）以满足正文对比；空状态/占位符等都吃这个变量。 */
-  --text-faint: #71767f;
+  /* 结构分隔与控件边界 */
+  --border-subtle: #dfdad0;
+  --border-faint: #eae6dc;
+  --border-strong: #c4bfb2;
+  --border-control: #7c8078;
+  --border-titlebar: rgb(36 34 28 / 0.06);
 
-  /* 焦点提示不随用户强调色变化，避免亮黄/浅灰强调色在浅底上失去轮廓。 */
-  --focus-ring: #1d4ed8;
-  --on-accent: #ffffff;
-  --on-accent-press: #ffffff;
+  /* 正文四档字色（浓墨 / 常墨 / 淡墨） */
+  --text-strong: #1a1b18;
+  --text-normal: #3f423d;
+  --text-muted: #6e716a;
+  --text-faint: #6e716a;
 
-  --accent-weak: #eef3fd;
-  --accent-weak-2: #e3ecfc;
-  --accent-text: #2a63d8;
-  --video-accent: #7aa6ff;
-  /* 小号状态文字在对应浅色底上均保持至少 4.5:1。 */
-  --status-ok: #147a52;
+  /* 键盘焦点环与固定主操作（苍松黛墨）／阅读定位色（天青汝瓷） */
+  --focus-ring: #235047;
+  --on-accent: #faf8f3;
+  --on-accent-press: #faf8f3;
+
+  --accent-weak: #e3efea;
+  --accent-weak-2: #d0e4dc;
+  --accent-text: #235047;
+  --video-accent: #8ac2b4;
+
+  /* 重点批注语义（赭石流金）：专属于重点句半行荧光、时间轴星标与温习提醒 */
+  --highlight-key-bg: #f6ebdc;
+  --highlight-key-text: #8a4f17;
+  --highlight-key-marker: #d98836;
+
+  /* 快学伴读 AI 语义（暮山紫烟） */
+  --ai-weak: #f0ebf5;
+  --ai-text: #563e68;
+  --ai-border: rgb(86 62 104 / 0.22);
+
+  /* 东方书房标题衬线体与天青五阶热力图釉色 */
+  --font-display: "Songti SC", "STSong", "Noto Serif CJK SC", var(--font-app);
+  --heat-0: #ebe7dc;
+  --heat-1: #cde1da;
+  --heat-2: #9bc4b8;
+  --heat-3: #579484;
+  --heat-4: #235047;
+
+  /* 课程函套「四雅书衣」专色（竹青 / 黛蓝 / 檀褐 / 烟紫） */
+  --folio-0: #3d6b5e;
+  --folio-1: #3e5a6e;
+  --folio-2: #7d5b3f;
+  --folio-3: #614e70;
+
+  /* 状态语义色（竹青 / 琥珀 / 朱砂，均满足 >= 4.5:1 对比度） */
+  --status-ok: #276044;
   --on-status-ok: #ffffff;
-  --status-ok-bg: #e9f6f0;
-  --status-warn: #975a00;
-  --status-warn-bg: #faf2e0;
-  --status-err: #c92a2a;
+  --status-ok-bg: #e5f1ea;
+  --status-warn: #8a5114;
+  --status-warn-bg: #fcf0de;
+  --status-err: #a63630;
   --on-status-err: #ffffff;
-  --status-err-bg: #fbeaea;
+  --status-err-bg: #fbe9e7;
 
-  /* 知识点主题色板：按主题在课程里的序号取模轮换，给长列表提供空间定位色。
-     只用于色点/色条等小面积图形（3:1 即达标），不当正文文字色用。 */
-  --topic-0: #2563eb;
-  --topic-1: #0d9488;
-  --topic-2: #d97706;
-  --topic-3: #7c3aed;
-  --topic-4: #db2777;
-  --topic-5: #65a30d;
+  /* 知识点主题色板：沉静纸墨色系 */
+  --topic-0: #235047;
+  --topic-1: #3e5a6e;
+  --topic-2: #8a4f17;
+  --topic-3: #563e68;
+  --topic-4: #3d6b5e;
+  --topic-5: #7d5b3f;
 
-  --scrollbar-thumb: #e0e2e8;
-  --scrollbar-thumb-hover: #d0d3da;
+  --scrollbar-thumb: #d5d0c4;
+  --scrollbar-thumb-hover: #bdb7a8;
 
-  /* 最轻的一档：分段控件的选中丸、悬浮小图标按钮那种「浮起 1mm」。
-     此前这些地方直接写 Tailwind 的 shadow-sm——那是按浅色背景调的 10% 纯黑，
-     放到暗色主题近黑的底上等于没有，浮层与背景完全糊在一起。
-     名字刻意不叫 --shadow-sm：Tailwind v4 自己在 @theme 里定义了同名变量，
-     重名会连带改掉全应用 shadow-sm 工具类的输出。 */
-  --shadow-raise: 0 1px 2px rgb(20 24 40 / 0.06), 0 1px 1px rgb(20 24 40 / 0.04);
-  --shadow-card: 0 1px 2px rgb(20 24 40 / 0.05), 0 4px 14px rgb(20 24 40 / 0.04);
-  --shadow-card-hover: 0 10px 26px rgb(20 24 40 / 0.1);
-  --shadow-pop: 0 8px 30px rgb(20 24 40 / 0.1);
+  /* 0.5px 视网膜发丝微边与温润漫射阴影（open-claude-ui §1.4） */
+  --shadow-raise:
+    0 0 0 0.5px rgb(36 34 28 / 0.075),
+    0 1px 2px rgb(36 34 28 / 0.04),
+    0 1px 1px rgb(36 34 28 / 0.02);
+  --shadow-card:
+    0 0 0 0.5px rgb(36 34 28 / 0.065),
+    0 2px 6px rgb(36 34 28 / 0.035),
+    0 8px 20px -6px rgb(36 34 28 / 0.05);
+  --shadow-card-hover:
+    0 0 0 0.5px rgb(36 34 28 / 0.12),
+    0 6px 14px -3px rgb(36 34 28 / 0.06),
+    0 16px 30px -8px rgb(36 34 28 / 0.08);
+  --shadow-pop:
+    0 0 0 0.5px rgb(36 34 28 / 0.09),
+    0 14px 34px -6px rgb(36 34 28 / 0.13),
+    0 4px 10px -2px rgb(36 34 28 / 0.05);
 }
 
-/* 深色：沿用当前冷调近黑层级，覆盖默认浅色变量。 */
+/* 深色：「东方书房 · 松烟古墨（#111210）」固定语义色板 */
 [data-theme="dark"] {
   color-scheme: dark;
 
-  --surface-app: #0a0c10;
-  --surface-rail: #0f1217;
-  --surface-sidebar: #12161c;
-  --surface-panel: #151a21;
-  --surface-header: #0e1116;
-  --surface-card: rgb(255 255 255 / 0.035);
-  --surface-card-hover: rgb(255 255 255 / 0.07);
-  --surface-card-active: rgb(74 132 255 / 0.16);
-  --surface-input: rgb(255 255 255 / 0.06);
-  --surface-stage: #000000;
-  --surface-titlebar: #0f1217;
+  --surface-app: #111210;
+  --surface-rail: rgb(22 24 21 / 0.86);
+  --surface-sidebar: rgb(22 24 21 / 0.86);
+  --surface-panel: #1b1d1a;
+  --surface-header: rgb(17 18 16 / 0.84);
+  --surface-card: #1e201d;
+  --surface-card-hover: #262924;
+  --surface-card-active: #213632;
+  --surface-input: #171916;
+  --surface-dialog: #1e201d;
+  --surface-stage: #141513;
+  --surface-titlebar: #111210;
 
-  --border-subtle: #414956;
-  --border-faint: #303742;
-  --border-strong: #687487;
-  /* #687487 在最亮的深色控件底 #252a30 上仍有 3.05:1。 */
-  --border-control: #687487;
-  --border-titlebar: rgb(255 255 255 / 0.06);
+  --glass-nav-bg: rgb(26 29 27 / 0.68);
+  --glass-toolbar-bg: rgb(20 22 20 / 0.72);
+  --glass-panel-bg: rgb(28 31 28 / 0.86);
+  --glass-reading-mask: rgb(27 29 26 / 0.92);
+  --glass-border-outer: rgb(255 255 255 / 0.11);
+  --glass-highlight-inner:
+    inset 0 1px 0 0 rgb(255 255 255 / 0.16),
+    inset 1px 0 0 0 rgb(255 255 255 / 0.09),
+    0 0 0 0.5px rgb(0 0 0 / 0.55);
+  --glass-blur-nav: blur(44px) saturate(2.1);
+  --glass-blur-panel: blur(36px) saturate(1.95);
+  --ambient-1: rgb(52 118 104 / 0.14);
+  --ambient-2: rgb(217 136 54 / 0.09);
+  --ambient-3: rgb(118 92 148 / 0.1);
+  --backdrop-scrim: transparent;
 
-  --text-strong: rgb(244 247 255 / 0.96);
-  --text-normal: rgb(228 234 245 / 0.72);
-  --text-muted: #a1abba;
-  /* 在深色 hover/active 表面上仍不低于正常小字所需的 4.5:1。 */
-  --text-faint: #8993a3;
+  --border-subtle: #2c302b;
+  --border-faint: #222521;
+  --border-strong: #6c736b;
+  --border-control: #767e75;
+  --border-titlebar: rgb(236 238 233 / 0.06);
 
-  --focus-ring: #8bb4ff;
+  --text-strong: #eceee9;
+  --text-normal: #c0c5be;
+  --text-muted: #8e948c;
+  --text-faint: #8e948c;
 
-  --accent-weak: rgb(74 132 255 / 0.16);
-  --accent-weak-2: rgb(74 132 255 / 0.24);
-  --accent-text: #8fb3ff;
-  --video-accent: #8fb3ff;
-  --status-ok: #34d399;
-  --on-status-ok: #000000;
-  --status-ok-bg: rgb(31 157 107 / 0.14);
-  --status-warn: #fbbf24;
-  --status-warn-bg: rgb(201 138 30 / 0.16);
-  --status-err: #f87171;
-  --on-status-err: #000000;
-  --status-err-bg: rgb(201 42 42 / 0.18);
+  --focus-ring: #a8d1c4;
 
-  /* 主题色板深色档：整体抬亮，保证在近黑底上仍清晰可辨。 */
-  --topic-0: #8fb3ff;
-  --topic-1: #5eead4;
-  --topic-2: #fbbf24;
-  --topic-3: #c4b5fd;
-  --topic-4: #f9a8d4;
-  --topic-5: #bef264;
+  --accent-weak: #213632;
+  --accent-weak-2: #2b4540;
+  --accent-text: #a8d1c4;
+  --video-accent: #8ac2b4;
 
-  --scrollbar-thumb: rgb(255 255 255 / 0.14);
-  --scrollbar-thumb-hover: rgb(255 255 255 / 0.26);
+  --highlight-key-bg: #36291a;
+  --highlight-key-text: #e8be82;
+  --highlight-key-marker: #d98836;
 
-  /* 暗色下光靠投影是分不开层次的：底已经接近纯黑，再黑也黑不出边界。
-     所以每档都叠一道 inset 顶部高光——模拟光从上方来，让抬起的面自己有一条亮边。
-     越高的层高光越亮，与投影一起构成「离底多远」的唯一线索。 */
-  --shadow-raise: inset 0 1px 0 rgb(255 255 255 / 0.04), 0 1px 2px rgb(0 0 0 / 0.45);
-  --shadow-card: inset 0 1px 0 rgb(255 255 255 / 0.05), 0 1px 2px rgb(0 0 0 / 0.4);
+  --ai-weak: #2b2233;
+  --ai-text: #d3c0e3;
+  --ai-border: rgb(211 192 227 / 0.24);
+
+  --heat-0: #262924;
+  --heat-1: #233b36;
+  --heat-2: #2f574e;
+  --heat-3: #498274;
+  --heat-4: #86b8a9;
+
+  --folio-0: #86b8a9;
+  --folio-1: #88abc4;
+  --folio-2: #c9a483;
+  --folio-3: #b59ec7;
+
+  --status-ok: #9ed1b5;
+  --on-status-ok: #122119;
+  --status-ok-bg: #1f352a;
+  --status-warn: #e8c082;
+  --status-warn-bg: #3a2e1e;
+  --status-err: #eea49e;
+  --on-status-err: #261413;
+  --status-err-bg: #3d2423;
+
+  --topic-0: #a8d1c4;
+  --topic-1: #88abc4;
+  --topic-2: #e8be82;
+  --topic-3: #d3c0e3;
+  --topic-4: #86b8a9;
+  --topic-5: #c9a483;
+
+  --scrollbar-thumb: rgb(236 238 233 / 0.16);
+  --scrollbar-thumb-hover: rgb(236 238 233 / 0.28);
+
+  /* 暗色下每档都叠一道 inset 顶部高光 + 0.5px 微亮环 */
+  --shadow-raise:
+    inset 0 1px 0 rgb(255 255 255 / 0.06),
+    0 0 0 0.5px rgb(255 255 255 / 0.05),
+    0 1px 2px rgb(0 0 0 / 0.45);
+  --shadow-card:
+    inset 0 1px 0 rgb(255 255 255 / 0.055),
+    0 0 0 0.5px rgb(255 255 255 / 0.05),
+    0 2px 6px rgb(0 0 0 / 0.38),
+    0 8px 20px -4px rgb(0 0 0 / 0.42);
   --shadow-card-hover:
-    inset 0 1px 0 rgb(255 255 255 / 0.07), 0 10px 26px rgb(0 0 0 / 0.5);
+    inset 0 1px 0 rgb(255 255 255 / 0.08),
+    0 0 0 0.5px rgb(255 255 255 / 0.1),
+    0 10px 26px rgb(0 0 0 / 0.52);
   --shadow-pop:
-    inset 0 1px 0 rgb(255 255 255 / 0.08), 0 12px 32px -8px rgb(0 0 0 / 0.6);
+    inset 0 1px 0 rgb(255 255 255 / 0.09),
+    0 0 0 0.5px rgb(255 255 255 / 0.09),
+    0 14px 36px -8px rgb(0 0 0 / 0.65);
+}
+
+/* 降低透明度（系统辅助功能偏好）：所有表面退回实色，并关闭背景模糊。 */
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --surface-rail: #f1efea;
+    --surface-sidebar: #f1efea;
+    --surface-panel: #ffffff;
+    --surface-header: #f8f7f4;
+    --surface-card: #ffffff;
+    --surface-card-hover: #eae6dd;
+    --surface-card-active: #e6efea;
+    --surface-input: #fcfcfd;
+    --surface-dialog: #ffffff;
+    --surface-stage-overlay: #000000;
+    --glass-nav-bg: #f1efea;
+    --glass-toolbar-bg: #f8f7f4;
+    --glass-panel-bg: #ffffff;
+    --glass-reading-mask: #ffffff;
+  }
+
+  [data-theme="dark"] {
+    --surface-rail: #161815;
+    --surface-sidebar: #161815;
+    --surface-panel: #1a1c19;
+    --surface-header: #161815;
+    --surface-card: #161b22;
+    --surface-card-hover: #1e242c;
+    --surface-card-active: #233834;
+    --surface-input: #1a1f26;
+    --surface-dialog: #1a1c19;
+    --surface-stage-overlay: #000000;
+    --glass-nav-bg: #161815;
+    --glass-toolbar-bg: #161815;
+    --glass-panel-bg: #1a1c19;
+    --glass-reading-mask: #1a1c19;
+  }
+
+  .ca-app-backdrop-img {
+    display: none !important;
+  }
+
+  *,
+  *::before,
+  *::after {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
 }
 
 html,

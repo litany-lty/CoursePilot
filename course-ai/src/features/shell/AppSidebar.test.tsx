@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import "@/i18n";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AppSidebar } from "./AppSidebar";
 
@@ -52,6 +52,18 @@ function baseProps(overrides: Partial<Parameters<typeof AppSidebar>[0]> = {}) {
     selectedCourseId: "course-1",
     onSelectCourse: vi.fn(),
     queueOpen: false,
+    nav: {
+      active: "library" as const,
+      queueCount: 0,
+      assistantActive: false,
+      theme: "light" as const,
+      themeToggleLabel: "切换到夜晚模式",
+      onSelectDestination: vi.fn(),
+      onOpenSettings: vi.fn(),
+      onOpenRecycleBin: vi.fn(),
+      onToggleAssistant: vi.fn(),
+      onToggleTheme: vi.fn(),
+    },
     ...overrides,
   };
 }
@@ -74,7 +86,8 @@ describe("AppSidebar", () => {
 
   it("renders the expanded library sidebar: brand, add button, course list", async () => {
     renderSidebar();
-    expect(screen.getByRole("complementary", { name: "课程侧栏" })).toBeInTheDocument();
+    expect(screen.getByRole("complementary", { name: "主导航侧栏" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "快学" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "添加课程文件夹" })).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: /申论课程/ })).toBeInTheDocument();
   });
@@ -86,13 +99,55 @@ describe("AppSidebar", () => {
     expect(onToggleCollapsed).toHaveBeenCalledTimes(1);
   });
 
-  it("does not render any navigation/global actions (now owned by AppRail)", async () => {
-    renderSidebar();
-    await screen.findByRole("button", { name: /申论课程/ });
-    expect(screen.queryByRole("button", { name: "处理队列" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "设置" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "回收站" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "切换到夜晚模式" })).not.toBeInTheDocument();
+  it("unified sidebar owns stable destinations and global actions", async () => {
+    const nav = baseProps().nav;
+    renderSidebar({ nav });
+
+    const destinations = screen.getByRole("navigation", { name: "侧栏导航" });
+    expect(within(destinations).getByRole("button", { name: "课程库" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(within(destinations).getByRole("button", { name: "学习" })).toBeInTheDocument();
+    expect(within(destinations).getByRole("button", { name: "任务" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "设置" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "回收站" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "问 AI" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "切换到夜晚模式" })).toBeInTheDocument();
+  });
+
+  it("routes global actions from the unified sidebar", async () => {
+    const nav = baseProps().nav;
+    renderSidebar({ nav });
+
+    fireEvent.click(screen.getByRole("button", { name: "学习" }));
+    expect(nav.onSelectDestination).toHaveBeenCalledWith("dashboard");
+
+    fireEvent.click(screen.getByRole("button", { name: "任务" }));
+    expect(nav.onSelectDestination).toHaveBeenCalledWith("queue");
+
+    fireEvent.click(screen.getByRole("button", { name: "课程库" }));
+    expect(nav.onSelectDestination).toHaveBeenCalledWith("library");
+
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    expect(nav.onOpenSettings).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "回收站" }));
+    expect(nav.onOpenRecycleBin).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "问 AI" }));
+    expect(nav.onToggleAssistant).toHaveBeenCalledTimes(1);
+  });
+
+  it("marks the current destination and shows the pending task count", async () => {
+    const nav = { ...baseProps().nav, active: "queue" as const, queueCount: 3 };
+    renderSidebar({ nav });
+
+    expect(screen.getByRole("button", { name: "任务" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(within(screen.getByRole("button", { name: "任务" })).getByText("3")).toBeInTheDocument();
   });
 
   it("workbench expanded: inlines the current course videos under the selected course", async () => {

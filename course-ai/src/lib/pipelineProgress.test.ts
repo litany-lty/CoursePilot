@@ -3,6 +3,7 @@ import i18n from "@/i18n";
 import {
   currentStage,
   overallProgress,
+  PIPELINE_STAGES,
   stageMessage,
   type StageJob,
 } from "./pipelineProgress";
@@ -50,12 +51,9 @@ describe("处理队列的整体进度", () => {
   it("跳过的阶段按做完算", () => {
     // 没配大模型时那五步整体跳过。若按未完成计，视频会永远停在四成，
     // 可它其实已经处理到头了。
-    const state = jobs(
-      done("audio"),
-      done("asr"),
-      { stage: "chapters", status: "canceled", progress: 0 },
-      { stage: "summary", status: "canceled", progress: 0 },
-    );
+    const state = jobs(...PIPELINE_STAGES.map(done),
+      { stage: "chapters", status: "canceled", progress: 0, message: "未配置大模型，已跳过自动生成（可在设置→大模型配置后手动生成）" },
+      { stage: "summary", status: "canceled", progress: 0, message: "未配置大模型，已跳过自动生成（可在设置→大模型配置后手动生成）" });
 
     expect(overallProgress(state)).toBe(1);
   });
@@ -68,7 +66,7 @@ describe("处理队列的整体进度", () => {
       { stage: "mindmap", status: "pending", progress: 0 },
     );
 
-    expect(overallProgress(state)).toBeCloseTo(1 / 3);
+    expect(overallProgress(state)).toBeCloseTo(1 / 10);
     expect(currentStage(state)?.stage).toBe("asr");
     expect(stageMessage(currentStage(state))).toBe("识别服务返回 500");
   });
@@ -114,6 +112,17 @@ describe("处理队列的整体进度", () => {
   it("什么都没有时是 0，不是 NaN", () => {
     expect(overallProgress({})).toBe(0);
     expect(stageMessage(currentStage({}))).toBe("等待中");
+  });
+
+  it("停止或部分取消不冒充完成，逐条载入阶段不会让进度回退", () => {
+    const partial = jobs(done("audio"));
+    expect(overallProgress(partial)).toBeCloseTo(0.1);
+    partial.asr = { stage: "asr", status: "canceled", progress: 0.99, message: "已取消" };
+    expect(overallProgress(partial)).toBeCloseTo(0.1);
+    partial.slides_ocr = { stage: "slides_ocr", status: "canceled", progress: 0.7, message: "已取消，3 页已认出" };
+    expect(overallProgress(partial)).toBeCloseTo(0.1);
+    partial.slides = done("slides");
+    expect(overallProgress(partial)).toBeCloseTo(0.2);
   });
 
   it("英文界面翻译阶段、等待和已知的后端进度", () => {

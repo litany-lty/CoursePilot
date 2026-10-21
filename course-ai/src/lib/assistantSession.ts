@@ -6,7 +6,7 @@ import type {
   ToolExecutionStatus,
 } from "./types";
 
-const STORAGE_KEY = "course-ai-assistant-session:v1";
+const STORAGE_KEY = "quick-learning-assistant-session:v1";
 export const MAX_ASSISTANT_TURNS = 20;
 export const MAX_ASSISTANT_ANSWER_CHARS = 24_000;
 export const MAX_ASSISTANT_REASONING_CHARS = 16_000;

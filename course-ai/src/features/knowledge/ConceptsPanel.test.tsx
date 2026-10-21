@@ -26,6 +26,12 @@ const {
   generate: vi.fn(),
   generateForConcept: vi.fn(),
 }));
+const { confirmMock } = vi.hoisted(() => ({ confirmMock: vi.fn() }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  confirm: confirmMock,
+  message: vi.fn(),
+  open: vi.fn(),
+}));
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     concepts: { get, analyze, cancelAnalyze, summarize },
@@ -122,6 +128,7 @@ describe("ConceptsPanel", () => {
     review.mockReset().mockResolvedValue(undefined);
     generate.mockReset().mockResolvedValue(3);
     generateForConcept.mockReset().mockResolvedValue(3);
+    confirmMock.mockReset().mockResolvedValue(true);
   });
 
   it("shows a course overview, concept summary, AI explanation, and clickable subtitle evidence", async () => {
@@ -364,6 +371,7 @@ describe("ConceptsPanel", () => {
 
     expect(await screen.findByText(/知识点没有增减，只更新总结即可/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /只更新总结/ }));
+    await waitFor(() => expect(confirmMock).toHaveBeenCalled());
     await waitFor(() => expect(summarize).toHaveBeenCalledWith("c1"));
   });
 

@@ -8,7 +8,7 @@ import { formatMs } from "@/lib/time";
 import type { Insets } from "@/lib/blackBars";
 import { formatInsetsText } from "./useVideoCrop";
 import { usePlayer } from "@/stores/player";
-import { useContainerWidth } from "@/lib/useContainerWidth";
+import { useContainerPixelWidth, useContainerWidth } from "@/lib/useContainerWidth";
 import {
   Check,
   Maximize,
@@ -34,9 +34,9 @@ import type { CaptionMode } from "@/stores/captionPrefs";
 
 const SPEEDS = [2, 1.5, 1.25, 1, 0.75, 0.5];
 const iconButtonClass =
-  "flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--surface-card-hover)] hover:text-[var(--text-strong)]";
+  "flex h-7 w-7 flex-none items-center justify-center rounded-full text-[var(--text-muted)] transition-[color,background-color,transform] duration-150 hover:bg-[var(--surface-card-hover)] hover:text-[var(--text-strong)] active:scale-95";
 const textButtonClass =
-  "h-7 whitespace-nowrap rounded-lg px-2 ca-t-sm font-medium text-[var(--text-normal)] transition hover:bg-[var(--surface-card-hover)] hover:text-[var(--text-strong)]";
+  "h-7 flex-none whitespace-nowrap rounded-full border border-white/10 bg-white/[0.04] px-2 lg:px-2.5 ca-t-sm font-medium text-[var(--text-normal)] transition-[color,background-color,border-color,transform] duration-150 hover:border-white/20 hover:bg-[var(--surface-card-hover)] hover:text-[var(--text-strong)] active:scale-95";
 const mobileMenuItemClass =
   "flex min-h-11 w-full items-center gap-3 px-3 py-2 text-left text-sm font-medium text-[var(--text-strong)] transition hover:bg-[var(--surface-card-hover)] focus-visible:bg-[var(--surface-card-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] disabled:cursor-not-allowed disabled:opacity-35";
 
@@ -65,6 +65,8 @@ export function Controls({
   danmakuOn,
   captionMode = "original",
   translationAvailable = false,
+  fillerPlaying = false,
+  keyPlaying = false,
   onCycleCaptionMode,
   onToggleCrop,
   onToggleCaptions,
@@ -100,6 +102,8 @@ export function Controls({
   /** 字幕显示模式（原文 / 双语 / 译文）；有当前语言的译文才出切换按钮。 */
   captionMode?: CaptionMode;
   translationAvailable?: boolean;
+  fillerPlaying?: boolean;
+  keyPlaying?: boolean;
   onCycleCaptionMode?: () => void;
   onToggleCrop: () => void;
   onToggleCaptions: () => void;
@@ -125,11 +129,6 @@ export function Controls({
   const moreTriggerRef = useRef<HTMLButtonElement>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const controlsRootRef = useRef<HTMLDivElement>(null);
-  // 分栏会让播放器远窄于窗口；控制组必须按自身可用宽度收起，而不是按 viewport 猜测。
-  // 只有真正窄（compact <600px，手机分栏/极窄）才把次级动作收进「更多」菜单；
-  // medium（600–899）在工作台分栏下完全放得下那排按钮，应继续平铺，不能算 compact——
-  // 否则半个屏宽的播放器（如 652px）会只剩 播放/时间/更多/全屏。
-  const compactControls = useContainerWidth(controlsRootRef) === "compact";
   // 首次开启要扫一遍音轨，几秒内还跳不了；按钮上直说，别让人以为已经在跳了。
   const skipSilenceLabel = skipSilenceLoading
     ? t("videoPlayer.skipSilenceAnalyzingShort")
@@ -141,6 +140,21 @@ export function Controls({
   // 一条边都没检测到时开关没有意义（也是「源片本来就带边」的线索）。
   // 但按钮不置灰：探测只在播放中才跑，没测到不等于没有。
   const hasCrop = Object.values(cropInsets).some((v) => v > 0);
+  // 分栏会让播放器远窄于窗口；控制组必须按自身可用宽度收起，而不是按 viewport 猜测。
+  // medium（600–899）在常规工作台分栏下继续平铺；但在 600–860px 区间内收紧双层倍速文案与间距，
+  // 并在跳停顿试跳、弹幕、双语切换同时展开导致总宽超出容器时自动回退 compact，防止右侧音量条与全屏钮被裁切。
+  const containerWidthMode = useContainerWidth(controlsRootRef);
+  const controlsWidth = useContainerPixelWidth(controlsRootRef);
+  const extraDesktopControlsWidth =
+    (showSkipNav ? 68 : 0) +
+    (danmakuAvailable ? 44 : 0) +
+    (captionsOn && translationAvailable && onCycleCaptionMode ? 56 : 0) +
+    (skipSilence && skipSilenceLoading ? 36 : 0);
+  const compactControls =
+    containerWidthMode === "compact" ||
+    (controlsWidth > 0 && controlsWidth < 580 + extraDesktopControlsWidth);
+  const tightDesktop = !compactControls && controlsWidth > 0 && controlsWidth < 860;
+  const compactPillSuffix = !compactControls && controlsWidth > 0 && controlsWidth < 740;
 
   useEffect(() => {
     if (speedOpen) speedItemRefs.current[0]?.focus();
@@ -280,13 +294,33 @@ export function Controls({
     items[nextIndex]?.focus();
   };
   const displayedRate = effectiveRate;
+  const rateDiffersFromBase = Math.abs(displayedRate - rate) >= 0.01;
   const volumePercent = muted ? 0 : Math.min(100, Math.max(0, volume * 100));
+  const fullSpeedLabel =
+    fillerPlaying && rateDiffersFromBase
+      ? `基础${formatRate(rate)}× · 当前无用段${formatRate(displayedRate)}x`
+      : keyPlaying && rateDiffersFromBase
+        ? `基础${formatRate(rate)}× · 当前重点段${formatRate(displayedRate)}x`
+        : smartRate && rateDiffersFromBase
+          ? `基础${formatRate(rate)}× · 当前${formatRate(displayedRate)}x`
+          : displayedRate === 1
+            ? t("videoPlayer.rate")
+            : `${formatRate(displayedRate)}x`;
+  const speedButtonLabel = tightDesktop
+    ? fillerPlaying && rateDiffersFromBase
+      ? `${formatRate(rate)}×→无用${formatRate(displayedRate)}x`
+      : keyPlaying && rateDiffersFromBase
+        ? `${formatRate(rate)}×→重点${formatRate(displayedRate)}x`
+        : smartRate && rateDiffersFromBase
+          ? `${formatRate(rate)}×→${formatRate(displayedRate)}x`
+          : fullSpeedLabel
+    : fullSpeedLabel;
 
   return (
     <div
       ref={controlsRootRef}
       data-controls-layout={compactControls ? "compact" : "full"}
-      className="ca-player-controls mt-1 flex items-center gap-1.5 text-sm text-[var(--text-normal)]"
+      className="ca-player-controls flex min-w-0 w-full items-center gap-1 text-sm text-[var(--text-normal)] lg:gap-1.5"
     >
       <Button
         size="icon"
@@ -294,18 +328,23 @@ export function Controls({
         onClick={onPlayPause}
         aria-label={playing ? t("videoPlayer.pause") : t("videoPlayer.play")}
         title={playing ? t("videoPlayer.pause") : t("videoPlayer.play")}
-        className="h-9 w-9 flex-none rounded-full bg-[var(--accent)] text-[var(--on-accent)] shadow-[0_1px_3px_rgb(0_0_0/0.25)] transition hover:bg-[var(--accent-press)] hover:text-[var(--on-accent-press)]"
+        className="ca-player-play-btn h-8 w-8 flex-none rounded-full bg-white/16 text-white shadow-[inset_0_1px_0_rgb(255_255_255/0.26),0_2px_8px_rgb(0_0_0/0.28)] transition-[color,background-color,transform] duration-150 hover:scale-[1.04] hover:bg-white/24 hover:text-white active:scale-95"
       >
-        {playing ? <Pause className="h-4 w-4 fill-current" /> : <Play className="h-4 w-4 fill-current" />}
+        {playing ? (
+          <Pause className="h-4 w-4 fill-current" />
+        ) : (
+          <Play className="ml-0.5 h-4 w-4 fill-current" />
+        )}
       </Button>
-      <span className="ca-player-controls-time whitespace-nowrap text-sm font-medium tabular-nums tracking-wide text-[var(--text-strong)]">
-        {formatMs(currentMs)} / {formatMs(durationMs)}
+      <span className="ca-player-controls-time ml-0.5 whitespace-nowrap text-xs font-medium tabular-nums tracking-wider text-[var(--text-strong)]">
+        {formatMs(currentMs)}
+        <span className="text-[var(--text-muted)]">{" / "}{formatMs(durationMs)}</span>
       </span>
 
-      <div className="min-w-2 flex-1" />
+      <div className="min-w-0.5 flex-1" />
 
       <div
-        className="ca-player-controls-desktop"
+        className="ca-player-controls-desktop min-w-0 shrink gap-1 lg:gap-1.5"
         aria-hidden={compactControls || undefined}
         inert={compactControls ? true : undefined}
       >
@@ -313,14 +352,19 @@ export function Controls({
         <button
           ref={speedTriggerRef}
           type="button"
-          className={`${textButtonClass} ${displayedRate !== 1 ? "text-[var(--video-accent)]" : ""}`}
+          className={`${textButtonClass} ${
+            displayedRate !== 1
+              ? "border-transparent bg-[var(--surface-card-active)] text-[var(--video-accent)] ring-1 ring-inset ring-[var(--video-accent)]/60"
+              : ""
+          }`}
           aria-haspopup="menu"
           aria-expanded={speedOpen}
           aria-label={t("videoPlayer.rateCurrent", { rate: formatRate(displayedRate) })}
+          title={fullSpeedLabel}
           onClick={() => setSpeedOpen((open) => !open)}
         >
-          {/* 菜单勾选基础倍速，触发按钮显示智能调速后的常态实际速度。 */}
-          {displayedRate === 1 ? t("videoPlayer.rate") : `${formatRate(displayedRate)}x`}
+          {/* 菜单勾选基础倍速，触发按钮显示智能调速后的两层语义（基础与当前实际倍速）。 */}
+          {speedButtonLabel}
         </button>
         {speedOpen && (
           <div
@@ -377,7 +421,7 @@ export function Controls({
         }`}
       >
         {t("videoPlayer.smartRateLabel", {
-          state: smartRate ? t("videoPlayer.smartRateEnabledState") : "",
+          state: smartRate && !compactPillSuffix ? t("videoPlayer.smartRateEnabledState") : "",
         })}
       </button>
       <button
@@ -408,7 +452,10 @@ export function Controls({
         }`}
       >
         {t("videoPlayer.skipSilenceLabel", {
-          state: skipSilence ? ` · ${skipSilenceLabel}` : "",
+          state:
+            skipSilence && (!compactPillSuffix || skipSilenceLoading)
+              ? ` · ${skipSilenceLabel}`
+              : "",
         })}
       </button>
       {showSkipNav && (
@@ -519,7 +566,7 @@ export function Controls({
         step={0.05}
         value={muted ? 0 : volume}
         onChange={(event) => onVolume(Number(event.target.value))}
-        className="course-video-volume hidden w-16 sm:block"
+        className="course-video-volume hidden min-w-7 w-11 shrink sm:block lg:w-16"
         style={
           {
             "--progress-percent": `${volumePercent}%`,
@@ -542,8 +589,8 @@ export function Controls({
           aria-haspopup="menu"
           aria-expanded={moreOpen}
           aria-controls={moreOpen ? moreMenuId : undefined}
-          aria-label={t("studyTab.more")}
-          title={t("studyTab.more")}
+          aria-label={t("videoPlayer.more")}
+          title={t("videoPlayer.more")}
           onClick={() => {
             setSpeedOpen(false);
             setMoreOpen((open) => !open);
@@ -565,7 +612,7 @@ export function Controls({
               ref={moreMenuRef}
               id={moreMenuId}
               role="menu"
-              aria-label={t("studyTab.more")}
+              aria-label={t("videoPlayer.more")}
               onKeyDown={handleMoreMenuKeyDown}
               className="ca-player-mobile-menu"
             >

@@ -1,11 +1,82 @@
-<svg width="300" height="300" viewBox="0 0 300 300" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <rect x="26" y="26" width="248" height="248" rx="60" fill="#2563EB"/>
-  <path d="M58 93C58 84.163 65.163 77 74 77H226C234.837 77 242 84.163 242 93V207C242 215.837 234.837 223 226 223H74C65.163 223 58 215.837 58 207V93Z" fill="#E0F2FE"/>
-  <rect x="74" y="93" width="104" height="114" rx="16" fill="#F8FAFC"/>
-  <rect x="90" y="111" width="72" height="54" rx="10" fill="#0F172A"/>
-  <path d="M115 124L133 138L115 152V124Z" fill="#2563EB"/>
-  <rect x="178" y="93" width="48" height="114" rx="16" fill="#BFDBFE"/>
-  <rect x="192" y="109" width="20" height="10" rx="5" fill="#1D4ED8"/>
-  <rect x="192" y="129" width="20" height="24" rx="8" fill="#F8FAFC"/>
-  <rect x="192" y="162" width="20" height="30" rx="8" fill="#DBEAFE"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <defs>
+    <!-- Apple Music 级多层深邃渐变底板（苍松翡翠 -> 墨玉深渊） -->
+    <linearGradient id="ql-bg" x1="160" y1="100" x2="864" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2E6B5E" />
+      <stop offset="48%" stop-color="#1D463E" />
+      <stop offset="100%" stop-color="#0F2420" />
+    </linearGradient>
+
+    <!-- 顶部 Apple Music 镜面流光氛围 -->
+    <radialGradient id="ql-glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(340 210) rotate(42) scale(560 440)">
+      <stop offset="0%" stop-color="#7AD3BE" stop-opacity="0.42" />
+      <stop offset="55%" stop-color="#3E8E7C" stop-opacity="0.14" />
+      <stop offset="100%" stop-color="#0F2420" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- 暖金氛围反射 -->
+    <radialGradient id="ql-warm" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(740 780) rotate(-135) scale(420 360)">
+      <stop offset="0%" stop-color="#F29B38" stop-opacity="0.26" />
+      <stop offset="100%" stop-color="#F29B38" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- 磨砂玻璃书卷卡片渐变 -->
+    <linearGradient id="ql-card" x1="270" y1="260" x2="540" y2="760" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.96" />
+      <stop offset="100%" stop-color="#E6EFEA" stop-opacity="0.88" />
+    </linearGradient>
+
+    <!-- 浮光琉璃播放棱镜渐变 -->
+    <linearGradient id="ql-prism" x1="450" y1="290" x2="780" y2="720" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9BE8D5" />
+      <stop offset="52%" stop-color="#52B69E" />
+      <stop offset="100%" stop-color="#287664" />
+    </linearGradient>
+
+    <!-- 灵动金珀光点 -->
+    <linearGradient id="ql-spark" x1="650" y1="250" x2="730" y2="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFD27D" />
+      <stop offset="100%" stop-color="#E68A2E" />
+    </linearGradient>
+
+    <filter id="ql-shadow" x="60" y="70" width="904" height="914" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="22" stdDeviation="24" flood-color="#050D0B" flood-opacity="0.45" />
+    </filter>
+
+    <filter id="ql-prism-shadow" x="400" y="250" width="440" height="540" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="-8" dy="14" stdDeviation="16" flood-color="#071714" flood-opacity="0.38" />
+    </filter>
+  </defs>
+
+  <!-- macOS Sequoia / Sonoma 标准 824x824 连续曲率圆角图标主体 -->
+  <g filter="url(#ql-shadow)">
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#ql-bg)" />
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#ql-glow)" />
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#ql-warm)" />
+    <!-- 顶部镜面内高光边 -->
+    <rect x="102" y="102" width="820" height="820" rx="183" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="4" />
+  </g>
+
+  <!-- 左侧：快学书页声波卡 -->
+  <rect x="276" y="272" width="248" height="480" rx="56" fill="url(#ql-card)" />
+  <!-- 书页内声波纹路（Apple Music 律动节拍 × 知识章节） -->
+  <rect x="332" y="366" width="116" height="22" rx="11" fill="#1E463E" fill-opacity="0.82" />
+  <rect x="332" y="422" width="88" height="22" rx="11" fill="#2A6256" fill-opacity="0.62" />
+  <rect x="332" y="478" width="104" height="22" rx="11" fill="#D9822B" fill-opacity="0.88" />
+  <rect x="332" y="534" width="72" height="22" rx="11" fill="#2A6256" fill-opacity="0.45" />
+
+  <!-- 右侧：Apple Music 级高透琉璃播放棱镜（叠压书页） -->
+  <g filter="url(#ql-prism-shadow)">
+    <path
+      d="M476 340C476 299.5 520.8 275.2 554.8 297.2L752.4 425.2C783.2 445.1 783.2 490.9 752.4 510.8L554.8 638.8C520.8 660.8 476 636.5 476 596V340Z"
+      fill="url(#ql-prism)"
+      stroke="#FFFFFF"
+      stroke-opacity="0.48"
+      stroke-width="5"
+      stroke-linejoin="round"
+    />
+  </g>
+
+  <!-- 右上：快学灵动金珀光点 -->
+  <circle cx="696" cy="296" r="34" fill="url(#ql-spark)" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="4" />
 </svg>

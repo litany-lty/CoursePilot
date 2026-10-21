@@ -45,7 +45,7 @@ export const DEFAULT_BINDINGS: ShortcutBindings = {
   captions: "c",
 };
 
-const STORAGE_KEY = "course-ai-shortcuts";
+const STORAGE_KEY = "quick-learning-shortcuts";
 
 /** 归一化 KeyboardEvent.key：字母统一小写，其余（Arrow*、空格等）原样。 */
 export function normalizeKey(key: string): string {

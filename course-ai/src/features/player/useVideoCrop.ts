@@ -154,6 +154,7 @@ export function useVideoCrop(
   };
 
   return {
+    aspect,
     cropOn,
     detecting,
     cropInsets,

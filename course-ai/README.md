@@ -128,7 +128,7 @@ cd src-tauri && cargo test
 
 ### 界面
 
-- 统一的可折叠侧栏；主题切换的圆形揭开动画（重 DOM 页面走即时路径，不卡顿）。
+- 统一的可折叠文字侧栏（折叠态切换为紧凑图标栏）；主题切换采用 220ms 柔和交叉淡化（支持减少动态效果与降低透明度回退）。
 - 回收站重做：按课程分组、缩略图、批量恢复／清除。
 - 视频拖拽排序、库内标题搜索、看完角标、「继续上次」横幅、时间戳显示开关。
 
@@ -142,8 +142,7 @@ cd src-tauri && cargo test
   iOS 上改为先抽音轨再上传（原来整片上传会 OOM）。
 - 点开视频不再等整片转封装和黑边探测——起播只剩一次查库。
 
-> 播放器上的「去黑边」开关已撤除：它是按亮度猜的，猜错会削掉画面，代价却是点开视频
-> 时几秒 ffmpeg 解码。黑边探测保留在后端，仅用于把黑边裁出课件截图之外。
+> 播放器提供按需开启的「去黑边」开关（默认尊重视频原始比例，开启后可随时一键还原）；黑边探测同时用于把黑边裁出课件截图之外。
 
 See `docs/superpowers/STATUS.md` for the full implementation status, the two
 documented spec deviations (enum provider, settings-table key storage), and

@@ -112,6 +112,21 @@ describe("CourseList", () => {
     expect(trigger).toHaveAttribute("aria-expanded", "false");
   });
 
+  it("passes the course id through the preprocess menu action", async () => {
+    const onPreprocessCourse = vi.fn();
+    renderList({ onPreprocessCourse });
+    const trigger = (await screen.findAllByRole("button", { name: "课程操作" }))[0];
+    fireEvent.click(trigger);
+
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: /预处理本课程|home\.preprocessCourse/ }),
+    );
+
+    expect(onPreprocessCourse).toHaveBeenCalledOnce();
+    expect(onPreprocessCourse).toHaveBeenCalledWith("c1");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
   it("does not move focus to the trigger when an outside pointer closes the menu", async () => {
     renderList({ selectedCourseId: "c1" });
     const courseButton = await screen.findByRole("button", { name: /申论课程/ });

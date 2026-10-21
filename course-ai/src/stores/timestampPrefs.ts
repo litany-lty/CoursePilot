@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-const KEY = "course-ai-show-timestamps";
+const KEY = "quick-learning-show-timestamps";
 
 /** 读初值：无值 / 非 "0" 一律按显示（默认显示，与旧行为一致）。 */
 function readShow(): boolean {

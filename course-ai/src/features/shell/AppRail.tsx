@@ -1,26 +1,25 @@
 import {
-  Book,
-  ClipboardList,
-  LayoutDashboard,
-  Library,
-  Moon,
-  PanelLeftOpen,
-  Settings,
-  Sparkles,
-  Sun,
-  Trash2,
-} from "lucide-react";
-import type { MouseEvent } from "react";
+  IconBrandQuickLearning,
+  IconDrawerExpand,
+  IconInkMillQueue,
+  IconMoonSeal,
+  IconPaperBasket,
+  IconScholarAi,
+  IconShelfArchive,
+  IconStudioSlider,
+  IconStudyChronicle,
+  IconSunSeal,
+} from "@/ui/icons/QuickLearningIcons";
 import { useTranslation } from "react-i18next";
-import { setThemeToggleOrigin } from "@/stores/theme";
+import type { SidebarDestination } from "./SidebarNav";
 
 /**
- * 全局唯一常驻细 rail（桌面端两态都渲染），接管所有全局动作：
- * 返回首页、展开侧栏、队列、Dashboard、助手开关、主题、回收站、设置。
- * 展开侧栏只保留课程相关的专属内容，不再重复这些全局按钮。
+ * 全局唯一常驻细 rail（桌面端折叠态渲染），接管所有全局动作：
+ * 缩放后，点击「当前所在页面」的图标即可展开侧栏；点击其他页面图标则直接切换页面，不展开侧栏。
  */
 export function AppRail({
   view,
+  active,
   sidebarExpanded,
   onExpandSidebar,
   queueOpen,
@@ -38,6 +37,7 @@ export function AppRail({
   onGoLibraryHome,
 }: {
   view: "library" | "workbench";
+  active?: SidebarDestination;
   sidebarExpanded: boolean;
   onExpandSidebar: () => void;
   queueOpen: boolean;
@@ -56,60 +56,87 @@ export function AppRail({
 }) {
   const { t } = useTranslation();
 
-  function toggleThemeFrom(event: MouseEvent<HTMLButtonElement>) {
-    const rect = event.currentTarget.getBoundingClientRect();
-    setThemeToggleOrigin(rect.left + rect.width / 2, rect.top + rect.height / 2);
-    onToggleTheme();
-  }
-
   const inWorkbench = view === "workbench";
+  const currentActive: SidebarDestination =
+    active ?? (queueOpen ? "queue" : "library");
+  const isLibraryActive = currentActive === "library";
+  const isDashboardActive = currentActive === "dashboard";
+  const isQueueActive = currentActive === "queue" || queueOpen;
+  const isRecycleActive = currentActive === "recycle";
+  const isSettingsActive =
+    currentActive === "settings" || currentActive === "dev";
 
   return (
-    <nav className="ca-rail" aria-label={t("nav.toolbar")}>
+    <nav className="ca-rail" data-tauri-drag-region aria-label={t("nav.toolbar")}>
       <button
-        className="rail-logo"
+        className={`rail-logo ${!inWorkbench && isLibraryActive ? "active" : ""}`}
         data-tip={inWorkbench ? t("nav.backToLibrary") : t("nav.libraryHome")}
         aria-label={inWorkbench ? t("nav.backToLibrary") : t("nav.libraryHome")}
-        onClick={inWorkbench ? onBackToLibrary : onGoLibraryHome}
+        aria-current={!inWorkbench && isLibraryActive ? "page" : undefined}
+        onClick={() => {
+          if (inWorkbench) {
+            onBackToLibrary();
+          } else if (!sidebarExpanded && isLibraryActive) {
+            onExpandSidebar();
+          } else {
+            onGoLibraryHome();
+          }
+        }}
       >
-        {inWorkbench ? <Book className="h-[18px] w-[18px]" /> : <Library className="h-[18px] w-[18px]" />}
+        {inWorkbench ? (
+          <IconShelfArchive className="h-[19px] w-[19px]" />
+        ) : (
+          <IconBrandQuickLearning className="h-[20px] w-[20px]" />
+        )}
       </button>
-      {!sidebarExpanded && (
+      {inWorkbench && !sidebarExpanded && (
         <button
           className="rail-btn"
           data-tip={t("nav.expandSidebar")}
           aria-label={t("nav.expandSidebar")}
           onClick={onExpandSidebar}
         >
-          <PanelLeftOpen className="h-5 w-5" />
-        </button>
-      )}
-      {view === "library" && (
-        <button
-          className={`rail-btn ${queueOpen ? "active" : ""}`}
-          data-tip={t("nav.queue")}
-          aria-label={t("nav.queue")}
-          onClick={onToggleQueue}
-        >
-          <ClipboardList className="h-5 w-5" />
-          {queueCount > 0 && <span className="rail-badge">{queueCount}</span>}
+          <IconDrawerExpand className="h-5 w-5" />
         </button>
       )}
       <button
-        className="rail-btn"
-        data-tip={t("nav.dashboard")}
-        aria-label={t("nav.dashboard")}
-        onClick={onOpenDashboard}
+        className={`rail-btn ${isDashboardActive ? "active" : ""}`}
+        data-tip={t("nav.destinations.study")}
+        aria-label={t("nav.destinations.study")}
+        aria-current={isDashboardActive ? "page" : undefined}
+        onClick={() => {
+          if (!sidebarExpanded && isDashboardActive) {
+            onExpandSidebar();
+          } else {
+            onOpenDashboard();
+          }
+        }}
       >
-        <LayoutDashboard className="h-5 w-5" />
+        <IconStudyChronicle className="h-5 w-5" />
       </button>
       <button
-        className={`rail-btn ${assistantActive ? "active" : ""}`}
+        className={`rail-btn ${isQueueActive ? "active" : ""}`}
+        data-tip={t("nav.destinations.tasks")}
+        aria-label={t("nav.destinations.tasks")}
+        aria-current={isQueueActive ? "page" : undefined}
+        onClick={() => {
+          if (!sidebarExpanded && isQueueActive && active !== undefined) {
+            onExpandSidebar();
+          } else {
+            onToggleQueue();
+          }
+        }}
+      >
+        <IconInkMillQueue className="h-5 w-5" />
+        {queueCount > 0 && <span className="rail-badge">{queueCount}</span>}
+      </button>
+      <button
+        className={`rail-btn rail-btn-ai ${assistantActive ? "active" : ""}`}
         data-tip={t("assistant.toggleAssistant")}
         aria-label={t("assistant.toggleAssistant")}
         onClick={onToggleAssistant}
       >
-        <Sparkles className="h-5 w-5" />
+        <IconScholarAi className="h-5 w-5" />
       </button>
       <div className="rail-sp" />
       <div className="rail-divider" aria-hidden="true" />
@@ -117,25 +144,43 @@ export function AppRail({
         className="rail-btn"
         data-tip={themeToggleLabel}
         aria-label={themeToggleLabel}
-        onClick={toggleThemeFrom}
+        onClick={onToggleTheme}
       >
-        {theme === "light" ? <Moon className="h-5 w-5" /> : <Sun className="h-5 w-5" />}
+        {theme === "light" ? (
+          <IconMoonSeal className="h-5 w-5" />
+        ) : (
+          <IconSunSeal className="h-5 w-5" />
+        )}
       </button>
       <button
-        className="rail-btn"
+        className={`rail-btn ${isRecycleActive ? "active" : ""}`}
         data-tip={t("nav.recycleBin")}
         aria-label={t("nav.recycleBin")}
-        onClick={onOpenRecycleBin}
+        aria-current={isRecycleActive ? "page" : undefined}
+        onClick={() => {
+          if (!sidebarExpanded && isRecycleActive) {
+            onExpandSidebar();
+          } else {
+            onOpenRecycleBin();
+          }
+        }}
       >
-        <Trash2 className="h-5 w-5" />
+        <IconPaperBasket className="h-5 w-5" />
       </button>
       <button
-        className="rail-btn"
-        data-tip={t("nav.settings")}
-        aria-label={t("nav.settings")}
-        onClick={onOpenSettings}
+        className={`rail-btn ${isSettingsActive ? "active" : ""}`}
+        data-tip={t("nav.destinations.settings")}
+        aria-label={t("nav.destinations.settings")}
+        aria-current={isSettingsActive ? "page" : undefined}
+        onClick={() => {
+          if (!sidebarExpanded && isSettingsActive) {
+            onExpandSidebar();
+          } else {
+            onOpenSettings();
+          }
+        }}
       >
-        <Settings className="h-5 w-5" />
+        <IconStudioSlider className="h-5 w-5" />
       </button>
     </nav>
   );

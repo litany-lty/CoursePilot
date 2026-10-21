@@ -72,7 +72,7 @@ export function reviewTotals(
   );
 }
 
-const DAILY_GOAL_KEY = "course-ai-daily-goal-min";
+const DAILY_GOAL_KEY = "quick-learning-daily-goal-min";
 export const DEFAULT_DAILY_GOAL_MIN = 30;
 
 /** 每日学习目标（分钟）：无/非法记录时回落到默认值。 */
@@ -106,11 +106,12 @@ export function dayReviews(rows: DayTotal[], day: string): number {
   return rows.find((r) => r.day === day)?.reviews ?? 0;
 }
 
-/** 人类可读时长：分钟 / 小时+分。 */
+/** 人类可读时长：分钟 / 小时+分（0 < ms < 60000 显示为“不到 1 分钟”，避免与“今天已学习”冲突）。 */
 export function formatDuration(ms: number, language?: string): string {
   const locale = currentLanguage(language);
+  if (ms <= 0) return translated("time.minute", locale, { count: 0 });
+  if (ms < 60_000) return translated("time.lessThanOneMinute", locale);
   const min = Math.round(ms / 60000);
-  if (min <= 0) return translated("time.minute", locale, { count: 0 });
   if (min < 60) return translated("time.minute", locale, { count: min });
   const h = Math.floor(min / 60);
   const m = min % 60;

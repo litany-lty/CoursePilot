@@ -11,6 +11,7 @@ export type ArtifactKind = "chapters" | "summary" | "notes" | "quiz" | "mindmap"
 
 export const qk = {
   courses: () => ["courses"] as const,
+  courseOverview: () => ["course-overview"] as const,
   videos: {
     all: () => ["videos"] as const,
     list: (courseId: string | null) => ["videos", courseId] as const,
@@ -28,6 +29,8 @@ export const qk = {
   artifact: (kind: ArtifactKind, videoId: string) => [kind, videoId] as const,
   staleArtifacts: (videoId: string) => ["ai-stale", videoId] as const,
   transcripts: (videoId: string) => ["transcripts", videoId] as const,
+  transcriptReview: (videoId: string) => ["transcript-review", videoId] as const,
+  playbackMarks: (videoId: string) => ["playback-marks", videoId] as const,
   slides: (videoId: string) => ["slides", videoId] as const,
   slideImage: (videoId: string, imagePath: string) =>
     ["slide-image", videoId, imagePath] as const,

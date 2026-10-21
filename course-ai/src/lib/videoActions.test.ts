@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canRecorrect } from "./videoActions";
+import { batchPreprocessTargets, canRecorrect, preprocessingSummary } from "./videoActions";
 import type { VideoListItem } from "@/lib/types";
 
 function video(over: Partial<VideoListItem> = {}): VideoListItem {
@@ -44,9 +44,64 @@ describe("canRecorrect", () => {
     );
   });
 
+  it("批量预处理只收未处理和失败的，跳过已完成、处理中和已在队列里的", () => {
+    const videos = [
+      video({ id: "pending" }),
+      video({ id: "failed", processed_status: "failed" }),
+      video({ id: "done", processed_status: "done" }),
+      video({ id: "running", processed_status: "processing" }),
+      video({ id: "queued-pending" }),
+    ];
+    expect(
+      batchPreprocessTargets(videos, new Set(["queued-pending"])).map((item) => item.id),
+    ).toEqual(["pending", "failed"]);
+  });
+
   it("既没有文稿也没有字幕标记的，只能从头处理", () => {
     expect(canRecorrect(video())).toBe(false);
     // 状态写着已处理但库里没有文稿（处理失败后状态没回滚等）也一样：没得可纠。
     expect(canRecorrect(video({ processed_status: "done" }))).toBe(false);
+  });
+});
+
+
+describe("preprocessing summary", () => {
+  it("does not treat completed speech recognition as complete materials", () => {
+    const summary = preprocessingSummary(video({ processed_status: "done", has_transcript: true }), {
+      asr: { stage: "asr", status: "done", progress: 1 },
+      chapters: { stage: "chapters", status: "failed", progress: 0, message: "parse error" },
+    });
+    expect(summary).toMatchObject({ status: "partial", failed: 1, completed: 1, stage: "chapters" });
+  });
+
+  it("includes partially completed lessons in the course batch", () => {
+    const partial = video({ processed_status: "done", preprocessing: { status: "partial", completed: 9, total: 10, failed: 1, stage: "chapters", message: "parse error" } });
+    expect(batchPreprocessTargets([partial], new Set())).toEqual([partial]);
+    expect(batchPreprocessTargets([partial], new Set([partial.id]))).toEqual([]);
+  });
+
+  it("keeps the full summary when only one completed stage was pushed", () => {
+    const snapshot = { status: "partial" as const, completed: 9, total: 10, failed: 0, stage: null, message: null };
+    expect(preprocessingSummary(video({ preprocessing: snapshot }), {
+      chapters: { stage: "chapters", status: "done", progress: 1 },
+    })).toEqual(snapshot);
+    expect(preprocessingSummary(video({ preprocessing: { ...snapshot, status: "done", completed: 10 } }), {
+      chapters: { stage: "chapters", status: "done", progress: 1 },
+    }).status).toBe("done");
+  });
+
+  it("shows an admitted retry as queued while old failed jobs are being refreshed", () => {
+    const queued = video({ preprocessing: { status: "queued", completed: 1, total: 2, failed: 1, stage: "chapters", message: "old error" } });
+    expect(preprocessingSummary(queued, {
+      asr: { stage: "asr", status: "done", progress: 1 },
+      chapters: { stage: "chapters", status: "failed", progress: 0 },
+    }, true).status).toBe("queued");
+  });
+
+  it("keeps interrupted steps distinct from fully ready materials", () => {
+    expect(preprocessingSummary(video(), {
+      asr: { stage: "asr", status: "done", progress: 1 },
+      chapters: { stage: "chapters", status: "canceled", progress: 0 },
+    }).status).toBe("partial");
   });
 });

@@ -1,9 +1,11 @@
-const RESUME_PREFIX = "course-ai-resume:";
+const RESUME_PREFIX = "quick-learning-resume:";
 
 export type StudyTab = "overview" | "transcript" | "notes" | "quiz" | "more";
+export type MoreView = "quiz" | "slides" | "mindmap" | "clips" | "search" | "comments";
 
 export interface VideoResumeState {
   activeTab: StudyTab | null;
+  moreActiveView: MoreView | null;
   notesScrollTop: number;
   /** 文稿滚动位置（像素 scrollTop）。文稿改回原生滚动后按此恢复。 */
   transcriptScrollTop: number;
@@ -17,6 +19,7 @@ export interface VideoResumeState {
 
 const DEFAULT_RESUME_STATE: VideoResumeState = {
   activeTab: null,
+  moreActiveView: null,
   notesScrollTop: 0,
   transcriptScrollTop: 0,
   transcriptTopIndex: 0,
@@ -43,6 +46,17 @@ function isStudyTab(value: unknown): value is StudyTab {
     value === "notes" ||
     value === "quiz" ||
     value === "more"
+  );
+}
+
+function isMoreView(value: unknown): value is MoreView {
+  return (
+    value === "quiz" ||
+    value === "slides" ||
+    value === "mindmap" ||
+    value === "clips" ||
+    value === "search" ||
+    value === "comments"
   );
 }
 
@@ -73,6 +87,7 @@ export function readVideoResumeState(videoId: string): VideoResumeState {
     const parsed = JSON.parse(raw) as Partial<VideoResumeState>;
     return {
       activeTab: migrateStudyTab(parsed.activeTab),
+      moreActiveView: isMoreView(parsed.moreActiveView) ? parsed.moreActiveView : null,
       notesScrollTop: Math.max(0, finiteNumber(parsed.notesScrollTop, 0)),
       transcriptScrollTop: Math.max(0, finiteNumber(parsed.transcriptScrollTop, 0)),
       transcriptTopIndex: Math.max(0, finiteNumber(parsed.transcriptTopIndex, 0)),

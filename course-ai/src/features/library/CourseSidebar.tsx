@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils";
 export function CourseSidebar({
   selectedCourseId,
   onSelect,
+  onPreprocessCourse,
   onClearSelection,
   onOpenRecycleBin,
   onTransientCloseChange,
@@ -16,6 +17,7 @@ export function CourseSidebar({
 }: {
   selectedCourseId: string | null;
   onSelect: (id: string) => void;
+  onPreprocessCourse?: (id: string) => void;
   onClearSelection?: () => void;
   onOpenRecycleBin?: () => void;
   onTransientCloseChange?: (close: (() => void) | null) => void;
@@ -68,6 +70,7 @@ export function CourseSidebar({
         <CourseList
           selectedCourseId={selectedCourseId}
           onSelect={onSelect}
+          onPreprocessCourse={onPreprocessCourse}
           onClearSelection={onClearSelection}
           onTransientCloseChange={onTransientCloseChange}
         />

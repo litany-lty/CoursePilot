@@ -4,6 +4,7 @@ import type { CropStatus } from "../blackBars";
 import type { SkipRange } from "../silenceSkip";
 import type {
   Course,
+  CourseOverviewVideo,
   RelinkResult,
   TrashedVideo,
   Video,
@@ -33,6 +34,7 @@ export const subscriptions = {
 
 export const courses = {
   list: (): Promise<Course[]> => invoke("cmd_list_courses"),
+  overview: (): Promise<CourseOverviewVideo[]> => invoke("cmd_course_overview"),
   create: (name: string, rootPath: string): Promise<Course> =>
     invoke("cmd_create_course", { name, rootPath }),
   delete: (id: string): Promise<void> => invoke("cmd_delete_course", { id }),
@@ -68,8 +70,10 @@ export const videos = {
   mediaUrl: (videoId: string): Promise<string> =>
     invoke("cmd_media_url", { videoId }),
   // 原始二进制（后端 ipc::Response），不是 JSON 数字数组。
-  cover: (videoId: string): Promise<ArrayBuffer> =>
-    invoke("cmd_video_cover", { videoId }),
+  cover: (videoId: string, internalOnly?: boolean): Promise<ArrayBuffer> =>
+    internalOnly
+      ? invoke("cmd_video_cover", { videoId, internalOnly: true })
+      : invoke("cmd_video_cover", { videoId }),
   updateTitle: (id: string, title: string): Promise<Video> =>
     invoke("cmd_update_video_title", { id, title }),
   delete: (id: string): Promise<void> => invoke("cmd_delete_video", { id }),

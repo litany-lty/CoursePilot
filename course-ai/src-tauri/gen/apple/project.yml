@@ -1,4 +1,4 @@
-name: course-ai
+name: quick-learning
 options:
   bundleIdPrefix: dev.courseai.app
   deploymentTarget:
@@ -10,7 +10,7 @@ configs:
 settingGroups:
   app:
     base:
-      PRODUCT_NAME: course-ai
+      PRODUCT_NAME: quick-learning
       PRODUCT_BUNDLE_IDENTIFIER: dev.courseai.app
       CODE_SIGN_STYLE: Automatic
       DEVELOPMENT_TEAM: D4572P92SB
@@ -54,6 +54,7 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         CFBundleShortVersionString: 0.1.4
         CFBundleVersion: "0.1.4"
+        CFBundleDisplayName: 快学
         NSLocalNetworkUsageDescription: 需要访问本地开发服务器以加载课程库界面
         NSBonjourServices:
           - _http._tcp

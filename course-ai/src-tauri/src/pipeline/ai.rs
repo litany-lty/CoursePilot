@@ -214,7 +214,91 @@ pub struct ChapterDraft {
 }
 
 pub fn parse_chapters(content: &str) -> AppResult<Vec<ChapterDraft>> {
-    parse_lenient_json(content)
+    let value: serde_json::Value = parse_lenient_json(content)?;
+    let items = chapter_items(&value)?;
+    let mut drafts = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let title = obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if title.is_empty() {
+            continue;
+        }
+        let summary = obj
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let start_ms = read_chapter_ms(obj, &["start_ms", "startMs", "start", "begin_ms", "from"])
+            .ok_or_else(|| {
+                AppError::Pipeline(format!("章节「{title}」缺少可用的 start_ms（开始时间）"))
+            })?;
+        let end_ms = read_chapter_ms(obj, &["end_ms", "endMs", "end", "to"]).ok_or_else(|| {
+            AppError::Pipeline(format!("章节「{title}」缺少可用的 end_ms（结束时间）"))
+        })?;
+        drafts.push(ChapterDraft {
+            title: title.to_string(),
+            summary,
+            start_ms,
+            end_ms: end_ms.max(start_ms),
+        });
+    }
+    if drafts.is_empty() {
+        return Err(AppError::Pipeline("章节结果里没有可用章节".into()));
+    }
+    drafts.sort_by_key(|draft| draft.start_ms);
+    for index in 0..drafts.len().saturating_sub(1) {
+        if drafts[index].end_ms <= drafts[index].start_ms {
+            drafts[index].end_ms = drafts[index + 1].start_ms;
+        }
+    }
+    Ok(drafts)
+}
+
+fn chapter_items(value: &serde_json::Value) -> AppResult<&Vec<serde_json::Value>> {
+    match value {
+        serde_json::Value::Array(items) => Ok(items),
+        serde_json::Value::Object(map) => map
+            .get("chapters")
+            .or_else(|| map.get("items"))
+            .and_then(|item| item.as_array())
+            .ok_or_else(|| AppError::Pipeline("章节结果不是数组".into())),
+        _ => Err(AppError::Pipeline("章节结果不是数组".into())),
+    }
+}
+
+fn read_chapter_ms(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<i64> {
+    for key in keys {
+        let Some(value) = obj.get(*key) else {
+            continue;
+        };
+        if let Some(ms) = value.as_i64() {
+            return Some(ms.max(0));
+        }
+        if let Some(ms) = value.as_u64() {
+            return Some(ms.min(i64::MAX as u64) as i64);
+        }
+        if let Some(ms) = value.as_f64() {
+            if ms.is_finite() {
+                return Some(ms.max(0.0) as i64);
+            }
+        }
+        if let Some(text) = value.as_str() {
+            if let Ok(ms) = text.trim().parse::<i64>() {
+                return Some(ms.max(0));
+            }
+            if let Some(ms) = crate::pipeline::concepts::parse_mmss(text) {
+                return Some(ms);
+            }
+        }
+    }
+    None
 }
 
 /// 题型。模型偶尔会写成大写或带空格，统一按小写去空白匹配。
@@ -406,7 +490,7 @@ pub fn context_fingerprint(context: &str) -> Fingerprint {
     Fingerprint(digest[..16].to_string())
 }
 
-/// 记下这份产物是基于哪一版讲稿生成的。
+/// 记下这份产物是基于哪一版讲稿生成的，并同步更新版本化产物清单 `artifact_manifest`（Batch D）。
 ///
 /// 传的是**原始讲稿**的指纹，不是实际送进模型的那份：长视频送的是提要稿，
 /// 但「已过期」判断要跟着字幕和课件文字走，不能跟着我们内部的压缩结果走。
@@ -416,6 +500,19 @@ pub async fn record_artifact_source(
     artifact: &str,
     fingerprint: &Fingerprint,
 ) -> AppResult<()> {
+    record_artifact_manifest(db, video_id, artifact, fingerprint, "", &fingerprint.0, 0).await
+}
+
+pub async fn record_artifact_manifest(
+    db: &Db,
+    video_id: &str,
+    artifact: &str,
+    fingerprint: &Fingerprint,
+    model_identity: &str,
+    input_digest: &str,
+    byte_size: usize,
+) -> AppResult<()> {
+    let now = chrono::Utc::now().timestamp_millis();
     sqlx::query(
         "INSERT INTO ai_artifact_sources(video_id,artifact,fingerprint,generated_at)
          VALUES (?,?,?,?)
@@ -425,10 +522,117 @@ pub async fn record_artifact_source(
     .bind(video_id)
     .bind(artifact)
     .bind(&fingerprint.0)
-    .bind(chrono::Utc::now().timestamp_millis())
+    .bind(now)
+    .execute(&db.pool)
+    .await?;
+
+    let artifact_id = format!("{video_id}:{artifact}");
+    let location = format!("db:{artifact}");
+    sqlx::query(
+        "INSERT INTO artifact_manifest(
+            artifact_id, video_id, source_version, kind, recipe_version, model_identity,
+            input_digest, generation, state, location, byte_size, updated_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'ready', ?, ?, ?)
+         ON CONFLICT(video_id, kind) DO UPDATE SET
+            source_version = excluded.source_version,
+            recipe_version = excluded.recipe_version,
+            model_identity = excluded.model_identity,
+            input_digest = excluded.input_digest,
+            generation = artifact_manifest.generation + 1,
+            state = 'ready',
+            location = excluded.location,
+            byte_size = excluded.byte_size,
+            updated_at = excluded.updated_at",
+    )
+    .bind(&artifact_id)
+    .bind(video_id)
+    .bind(&fingerprint.0)
+    .bind(artifact)
+    .bind(CONTEXT_SCHEMA_VERSION)
+    .bind(model_identity)
+    .bind(input_digest)
+    .bind(&location)
+    .bind(byte_size as i64)
+    .bind(now)
     .execute(&db.pool)
     .await?;
     Ok(())
+}
+
+/// 判断指定产物在当前 `fingerprint` 下是否已经完整就绪（供「继续处理」命中缓存跳过重复计费调用，
+/// 手动「重新生成」命令仍直接调 `generate_*` 强制重算）。
+pub async fn is_artifact_manifest_ready(
+    db: &Db,
+    video_id: &str,
+    artifact: &str,
+    fingerprint: &Fingerprint,
+) -> bool {
+    let manifest_ok: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM artifact_manifest
+         WHERE video_id = ? AND kind = ? AND state = 'ready' AND source_version = ?
+         UNION ALL
+         SELECT 1 FROM ai_artifact_sources
+         WHERE video_id = ? AND artifact = ? AND fingerprint = ?
+         LIMIT 1",
+    )
+    .bind(video_id)
+    .bind(artifact)
+    .bind(&fingerprint.0)
+    .bind(video_id)
+    .bind(artifact)
+    .bind(&fingerprint.0)
+    .fetch_optional(&db.pool)
+    .await
+    .ok()
+    .flatten();
+    if manifest_ok.is_none() {
+        return false;
+    }
+    let has_data: Option<i64> = match artifact {
+        "chapters" => {
+            sqlx::query_scalar("SELECT 1 FROM chapters WHERE video_id = ? LIMIT 1")
+                .bind(video_id)
+                .fetch_optional(&db.pool)
+                .await
+                .ok()
+                .flatten()
+        }
+        "summary" => sqlx::query_scalar(
+            "SELECT 1 FROM summaries WHERE video_id = ? AND TRIM(content_md) <> '' LIMIT 1",
+        )
+        .bind(video_id)
+        .fetch_optional(&db.pool)
+        .await
+        .ok()
+        .flatten(),
+        "notes" => sqlx::query_scalar(
+            "SELECT 1 FROM notes WHERE video_id = ? AND ((content_md IS NOT NULL AND TRIM(content_md) <> '') OR (content_json IS NOT NULL AND TRIM(content_json) <> '')) LIMIT 1",
+        )
+        .bind(video_id)
+        .fetch_optional(&db.pool)
+        .await
+        .ok()
+        .flatten(),
+        "quiz" => {
+            sqlx::query_scalar("SELECT 1 FROM quizzes WHERE video_id = ? LIMIT 1")
+                .bind(video_id)
+                .fetch_optional(&db.pool)
+                .await
+                .ok()
+                .flatten()
+        }
+        "mindmap" => sqlx::query_scalar(
+            "SELECT 1 FROM mindmaps WHERE video_id = ? AND TRIM(markmap_md) <> '' LIMIT 1",
+        )
+        .bind(video_id)
+        .fetch_optional(&db.pool)
+        .await
+        .ok()
+        .flatten(),
+        _ => None,
+    };
+    has_data.is_some()
 }
 
 /// 哪些产物是基于旧讲稿生成的。
@@ -513,6 +717,18 @@ pub async fn migrate_context_fingerprints(db: &Db) -> AppResult<usize> {
         .bind(&legacy_fingerprint.0)
         .execute(&db.pool)
         .await?;
+        let _ = sqlx::query(
+            "UPDATE artifact_manifest
+             SET source_version=?, input_digest=?, recipe_version=?
+             WHERE video_id=? AND source_version=?",
+        )
+        .bind(&fresh_fingerprint.0)
+        .bind(&fresh_fingerprint.0)
+        .bind(CONTEXT_SCHEMA_VERSION)
+        .bind(&video_id)
+        .bind(&legacy_fingerprint.0)
+        .execute(&db.pool)
+        .await;
         rewritten += result.rows_affected() as usize;
     }
 
@@ -520,50 +736,60 @@ pub async fn migrate_context_fingerprints(db: &Db) -> AppResult<usize> {
     sqlx::query("DELETE FROM transcript_digests")
         .execute(&db.pool)
         .await?;
+    let _ = sqlx::query("DELETE FROM chunk_results WHERE node_key='digest'")
+        .execute(&db.pool)
+        .await;
     crate::commands::settings::set_setting(db, CONTEXT_SCHEMA_SETTING, CONTEXT_SCHEMA_VERSION)
         .await?;
     Ok(rewritten)
 }
 
-// ---------- 输入预算 ----------
+// ---------- 输入预算与共享 PreparedLecture（P03, P05） ----------
 
 /// 直接整篇送进 Prompt 的上限（字符）。绝大多数单节课在这以下。
 const CONTEXT_BUDGET_CHARS: usize = 20_000;
 /// 超预算时的分块大小。
 const DIGEST_CHUNK_CHARS: usize = 12_000;
 /// 每一块提要允许重试多少次。网络抖动用重试兜，而不是放宽「每块都要成功」这条要求。
-/// 每块的重试次数与退避（秒）。
-///
-/// 「缺一块整份作废」是刻意的——提要缺一段，五个产物都会静悄悄漏掉那一段，
-/// 用户根本看不出来，比直接失败糟得多。但这也把失败面从「部分可用」变成了
-/// 「整体失败」：块数多的长视频，只要端点持续抖动，整份就没了。
-///
-/// 所以退避得撑得住一次短暂的抖动。原来是 2s、4s，六秒就放弃，对分钟级波动毫无抵抗力。
-/// 现在给到 2s、6s、15s。代价有限：分块是**串行**的，而且一块失败就立刻中止整份，
-/// 所以最坏情况只多等这一块的重试预算（约 23 秒），不会按块数累乘。
-///
-/// 这个数字没有真实数据支撑，是个判断。上线后如果长视频仍然常常整份失败，
-/// 该看的是端点的实际错误分布，而不是继续往上加。
 #[cfg(not(test))]
 const DIGEST_CHUNK_BACKOFF_SECS: &[u64] = &[2, 6, 15];
 /// 测试里不真睡：**重试次数不变**（这才是被测的逻辑），只是不等。
-/// 试过 tokio 的假时钟，但它会连带把 sqlx 连接池的获取超时也一起跳掉。
 #[cfg(test)]
 const DIGEST_CHUNK_BACKOFF_SECS: &[u64] = &[0, 0, 0];
+
+/// 单节课只读共享输入（P03）：一次性完成字幕 + 板书合并与指纹计算，供五个 AI 产物分支并发复用，
+/// 避免五个分支重复查询数据库、重复合并文本、重复计算 SHA-256。
+#[derive(Debug, Clone)]
+pub struct PreparedLecture {
+    pub video_id: String,
+    pub full_context: String,
+    pub fingerprint: Fingerprint,
+}
+
+pub async fn prepare_lecture(
+    db: &Db,
+    video_id: &str,
+) -> AppResult<std::sync::Arc<PreparedLecture>> {
+    let full_context = lecture_context(db, video_id).await?;
+    let fingerprint = context_fingerprint(&full_context);
+    Ok(std::sync::Arc::new(PreparedLecture {
+        video_id: video_id.to_string(),
+        full_context,
+        fingerprint,
+    }))
+}
 
 /// 送进各生成任务的讲稿，以及它所基于的**原始讲稿**指纹。
 ///
 /// 指纹始终算在原始讲稿上，不是提要稿上：产物的「已过期」判断要跟着字幕和课件文字走，
 /// 而不是跟着我们内部的压缩结果走。
+#[derive(Debug, Clone)]
 pub struct LectureInput {
     pub context: String,
     pub fingerprint: Fingerprint,
 }
 
 /// 步骤内进度上报：(0..=1 的完成度, 给用户看的一句话)。None 表示调用方不关心。
-///
-/// 用共享引用的 `dyn Fn` 而不是 `FnMut`：它要跨多个 await 活着，可变借用会把调用方
-/// 整段卡住；Send + Sync 是因为流水线整个跑在 tokio 任务里。
 pub type Progress<'a> = Option<&'a (dyn Fn(f64, &str) + Send + Sync)>;
 
 /// 报一次进度（没有回调就什么都不做）。
@@ -574,9 +800,6 @@ pub fn report(progress: Progress<'_>, at: f64, message: &str) {
 }
 
 /// 把子步骤自己的 0..1 映射到父步骤进度条的 [from, to] 区间。
-///
-/// 长讲稿要先压提要，那是真正耗时的一段且有 N/M 可数；它占「准备讲稿」这半截，
-/// 后面留给模型调用。没有这层映射，子步骤会把整条进度条走满再回退。
 fn scoped<'a>(progress: Progress<'a>, from: f64, to: f64) -> impl Fn(f64, &str) + Send + Sync + 'a {
     move |fraction: f64, message: &str| {
         report(
@@ -587,45 +810,63 @@ fn scoped<'a>(progress: Progress<'a>, from: f64, to: f64) -> impl Fn(f64, &str) 
     }
 }
 
-// 单次模型调用切不出内部进度，只能给出阶段位置。数值本身不重要，重要的是
-// 进度条在「开始→取到讲稿→发出请求→拿到回复→写库」之间确实动过几次——
-// 一条长时间纹丝不动的进度条，用户读到的是「卡死了」。
 const AT_CONTEXT: f64 = 0.05;
 const AT_REQUEST: f64 = 0.55;
 const AT_PARSE: f64 = 0.85;
 const AT_STORE: f64 = 0.95;
 
-/// 取一份送得进模型的讲稿。
-///
-/// 短片直接整篇；长片改用**提要稿**——原来五个任务各把整份讲稿发一遍且没有任何上限，
-/// 三小时的长讲座正文六万字符以上，五个任务会依次撞上下文上限、连环失败。
-///
-/// 提要稿按讲稿指纹缓存：五个任务共用同一份，且字幕一变自动作废。不缓存的话五个任务
-/// 各做一轮分块压缩，比原来更贵。
-pub async fn budgeted_context(
+fn digest_inflight_lock(video_id: &str, fingerprint: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<(String, String), std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    if guard.len() > 256 {
+        guard.clear();
+    }
+    guard
+        .entry((video_id.to_string(), fingerprint.to_string()))
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// 基于已准备好的 `PreparedLecture` 获取符合上下文预算的输入（短片零拷贝/零查询直接返回，
+/// 长片通过进程内单飞锁 + 分块持久化缓存确保并发分支只生成一次提要稿）。
+pub async fn budgeted_context_from_prepared(
     db: &Db,
     provider: &Provider,
     model: &str,
-    video_id: &str,
+    prepared: &PreparedLecture,
     progress: Progress<'_>,
 ) -> AppResult<LectureInput> {
-    let full = lecture_context(db, video_id).await?;
-    let fingerprint = context_fingerprint(&full);
-    if full.chars().count() <= CONTEXT_BUDGET_CHARS {
+    if prepared.full_context.chars().count() <= CONTEXT_BUDGET_CHARS {
         return Ok(LectureInput {
-            context: full,
-            fingerprint,
+            context: prepared.full_context.clone(),
+            fingerprint: prepared.fingerprint.clone(),
         });
     }
 
-    if let Some(cached) = cached_digest(db, video_id, &fingerprint.0).await? {
+    let lock = digest_inflight_lock(&prepared.video_id, &prepared.fingerprint.0);
+    let _guard = lock.lock().await;
+
+    if let Some(cached) = cached_digest(db, &prepared.video_id, &prepared.fingerprint.0).await? {
         return Ok(LectureInput {
             context: cached,
-            fingerprint,
+            fingerprint: prepared.fingerprint.clone(),
         });
     }
 
-    let digest = build_digest(db, provider, model, &full, progress).await?;
+    let digest = build_digest(
+        db,
+        provider,
+        model,
+        &prepared.video_id,
+        &prepared.fingerprint.0,
+        &prepared.full_context,
+        progress,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO transcript_digests(video_id,fingerprint,content,generated_at)
          VALUES (?,?,?,?)
@@ -633,8 +874,8 @@ pub async fn budgeted_context(
            fingerprint=excluded.fingerprint, content=excluded.content,
            generated_at=excluded.generated_at",
     )
-    .bind(video_id)
-    .bind(&fingerprint.0)
+    .bind(&prepared.video_id)
+    .bind(&prepared.fingerprint.0)
     .bind(&digest)
     .bind(chrono::Utc::now().timestamp_millis())
     .execute(&db.pool)
@@ -642,8 +883,20 @@ pub async fn budgeted_context(
 
     Ok(LectureInput {
         context: digest,
-        fingerprint,
+        fingerprint: prepared.fingerprint.clone(),
     })
+}
+
+/// 取一份送得进模型的讲稿。
+pub async fn budgeted_context(
+    db: &Db,
+    provider: &Provider,
+    model: &str,
+    video_id: &str,
+    progress: Progress<'_>,
+) -> AppResult<LectureInput> {
+    let prepared = prepare_lecture(db, video_id).await?;
+    budgeted_context_from_prepared(db, provider, model, &prepared, progress).await
 }
 
 async fn cached_digest(db: &Db, video_id: &str, fingerprint: &str) -> AppResult<Option<String>> {
@@ -657,19 +910,103 @@ async fn cached_digest(db: &Db, video_id: &str, fingerprint: &str) -> AppResult<
         .map(|(_, content)| content))
 }
 
-/// 分块压缩。提要用的模型单独路由（`AiTask::Digest`）——这一步只是压缩，
-/// 不值得用贵模型；没配就退回调用方给的那个。
+fn short_hash(text: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+    digest[..16].to_string()
+}
+
+/// 按课件换页（`(板书)` 行）与自然段落边界切分长讲稿，并在后续分块头部附上简短只读前文衔接（§5.4）。
 ///
-/// **每一块都必须成功**。提要稿是五个下游产物的唯一输入，缺一块就意味着摘要、笔记、
-/// 出题、脑图、章节全都没看过那一段内容，而界面上完全看不出来。这里原来照抄了课程
-/// 知识分析的「八成成品率」门槛，但那个场景不一样：那边的部分结果仍是一份可用的知识库，
-/// 门槛防的是「用残缺结果替换完整旧数据」；这边没有任何「部分可用」的解释。
-///
-/// 网络抖动用**逐块重试**兜，而不是降低门槛：重试能救回偶发失败，真失败仍然拦住。
+/// 规则：
+/// 1. 当当前分块已累计达到 `max_chars * 3 / 4` 且遇到新的 `(板书)` 换页行时，优先在换页前切开，避免把同一页推导切碎；
+/// 2. 否则在不超过 `max_chars` 的行边界切分；单行超长时退回字符切分；
+/// 3. 从第 2 块起，在块首附上上一块末尾一行的只读衔接提示（最多 120 字符），避免跨块例题或公式丢失指代。
+pub fn split_lecture_on_boundaries(full: &str, max_chars: usize) -> Vec<String> {
+    let trimmed = full.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return Vec::new();
+    }
+    if trimmed.chars().count() <= max_chars {
+        return vec![trimmed.to_string()];
+    }
+
+    let soft_slide_split = (max_chars * 3) / 4;
+    let mut raw_chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_chars = 0usize;
+
+    for line in trimmed.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let line_chars = line.chars().count();
+        let is_slide_boundary = line.contains(" (板书) ");
+
+        if current_chars > 0
+            && ((is_slide_boundary && current_chars >= soft_slide_split)
+                || current_chars + 1 + line_chars > max_chars)
+        {
+            raw_chunks.push(std::mem::take(&mut current));
+            current_chars = 0;
+        }
+
+        if line_chars > max_chars {
+            if !current.is_empty() {
+                raw_chunks.push(std::mem::take(&mut current));
+                current_chars = 0;
+            }
+            for piece in crate::pipeline::rag::split_by_chars(line, max_chars) {
+                if !piece.trim().is_empty() {
+                    raw_chunks.push(piece);
+                }
+            }
+            continue;
+        }
+
+        if !current.is_empty() {
+            current.push('\n');
+            current_chars += 1;
+        }
+        current.push_str(line);
+        current_chars += line_chars;
+    }
+    if !current.is_empty() {
+        raw_chunks.push(current);
+    }
+
+    let mut out = Vec::with_capacity(raw_chunks.len());
+    let mut prev_tail: Option<String> = None;
+    for chunk in raw_chunks {
+        let tail_line = chunk
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l.chars().take(120).collect::<String>());
+        if let Some(prev) = &prev_tail {
+            out.push(format!(
+                "[前文衔接（只读参考，勿重复摘录）] {prev}\n{chunk}"
+            ));
+        } else {
+            out.push(chunk);
+        }
+        prev_tail = tail_line;
+    }
+    out
+}
+
+/// 分块压缩（P05, §5.4）：
+/// 1. 优先按课件换页与段落边界切分（带只读邻接衔接）；
+/// 2. 每一块校验非空后立即写入 `chunk_results`（按 `video_id + node_key + source_range + chunk_key + input_digest` 索引），
+///    若最后一块因网络抖动失败，下次重试直接复用前面已落库的分块，不再整份推倒重算；
+/// 3. 未命中的分块以受控并发（`DIGEST_AND_REVIEW_CONCURRENCY = 2`）在全局调度器配额下执行，
+///    完成后严格按 `chunk_idx` 顺序拼接；若拼接后仍超出 `CONTEXT_BUDGET_CHARS`，执行有界二层归并，禁止硬截断尾部。
 async fn build_digest(
     db: &Db,
     fallback_provider: &Provider,
     fallback_model: &str,
+    video_id: &str,
+    source_version: &str,
     full: &str,
     progress: Progress<'_>,
 ) -> AppResult<String> {
@@ -683,33 +1020,188 @@ async fn build_digest(
         None => (fallback_provider, fallback_model, None),
     };
 
-    let chunks = crate::pipeline::rag::split_by_chars(full, DIGEST_CHUNK_CHARS);
+    let chunks = split_lecture_on_boundaries(full, DIGEST_CHUNK_CHARS);
     if chunks.is_empty() {
         return Err(AppError::Other("讲稿为空，无法生成提要".into()));
     }
-    let total = chunks.len();
-    let mut parts = Vec::with_capacity(total);
-    for (index, chunk) in chunks.iter().enumerate() {
-        let text = digest_one_chunk(provider, model, chunk)
-            .await
-            // rewrap 而不是 Other：这层只是加了句说明，「重试救不了」的判断得原样传上去，
-            // 上层靠它决定后面四个任务还跑不跑。
-            .map_err(|error| {
-                error
-                    .rewrap(format!(
-                        "讲稿提要第 {}/{total} 块失败，整份作废（缺一块会让五个产物都漏掉那一段）：{error}",
-                        index + 1
-                    ))
-                    .with_account_profile(profile_id)
-            })?;
-        parts.push(text);
-        // 长讲座这里是真正的耗时大头，每块都报一次——用户看得见它在往前走。
-        report(
-            progress,
-            (index + 1) as f64 / total as f64,
-            &format!("压缩长讲稿 {}/{total} 块", index + 1),
-        );
+    let level1 = digest_chunk_batch(
+        db,
+        provider,
+        model,
+        profile_id,
+        video_id,
+        source_version,
+        "digest",
+        chunks,
+        progress,
+    )
+    .await?;
+
+    // 有界分层归并（§5.4）：当超长视频的一层分块提要拼接后仍超过 CONTEXT_BUDGET_CHARS 时，
+    // 按同样规则做第二层归并（缓存于 node_key='digest_l2'），保留 [mm:ss] 锚点且绝不硬截断尾部。
+    if level1.chars().count() > CONTEXT_BUDGET_CHARS {
+        let l2_chunks = split_lecture_on_boundaries(&level1, DIGEST_CHUNK_CHARS);
+        if l2_chunks.len() > 1 {
+            return digest_chunk_batch(
+                db,
+                provider,
+                model,
+                profile_id,
+                video_id,
+                source_version,
+                "digest_l2",
+                l2_chunks,
+                progress,
+            )
+            .await;
+        }
     }
+    Ok(level1)
+}
+
+async fn digest_chunk_batch(
+    db: &Db,
+    provider: &Provider,
+    model: &str,
+    profile_id: Option<&str>,
+    video_id: &str,
+    source_version: &str,
+    node_key: &str,
+    chunks: Vec<String>,
+    progress: Progress<'_>,
+) -> AppResult<String> {
+    use futures_util::stream::StreamExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let total = chunks.len();
+    let cached_rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT chunk_key, input_digest, payload_ref
+         FROM chunk_results
+         WHERE video_id = ? AND node_key = ? AND source_range = ?",
+    )
+    .bind(video_id)
+    .bind(node_key)
+    .bind(source_version)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap_or_default();
+    let mut cached_by_idx: std::collections::HashMap<usize, (String, String)> = cached_rows
+        .into_iter()
+        .filter_map(|(key, hash, payload)| {
+            key.parse::<usize>()
+                .ok()
+                .filter(|_| !payload.trim().is_empty())
+                .map(|i| (i, (hash, payload)))
+        })
+        .collect();
+
+    let halted = std::sync::Arc::new(AtomicBool::new(false));
+    let indexed_chunks: Vec<(usize, String, String, Option<String>)> = chunks
+        .into_iter()
+        .enumerate()
+        .map(|(index, chunk)| {
+            let c_hash = short_hash(&chunk);
+            let cached = cached_by_idx
+                .remove(&index)
+                .filter(|(stored_hash, _)| stored_hash == &c_hash)
+                .map(|(_, text)| text);
+            (index, chunk, c_hash, cached)
+        })
+        .collect();
+
+    let mut stream = futures_util::stream::iter(indexed_chunks)
+        .map(|(index, chunk, chunk_hash, cached)| {
+            let halted = std::sync::Arc::clone(&halted);
+            async move {
+                if let Some(existing) = cached {
+                    return Ok::<(usize, String), (usize, AppError)>((index, existing));
+                }
+                if halted.load(Ordering::SeqCst) {
+                    return Err((
+                        index,
+                        AppError::Other("前序分块已因永久或账号错误中止".into()),
+                    ));
+                }
+                match digest_one_chunk(provider, model, &chunk).await {
+                    Ok(text) => {
+                        let now = chrono::Utc::now().timestamp_millis();
+                        let _ = sqlx::query(
+                            "INSERT INTO chunk_results (
+                                video_id, node_key, chunk_key, source_range,
+                                input_digest, payload_ref, validated_at
+                             )
+                             VALUES (?, ?, ?, ?, ?, ?, ?)
+                             ON CONFLICT(video_id, node_key, chunk_key) DO UPDATE SET
+                                source_range = excluded.source_range,
+                                input_digest = excluded.input_digest,
+                                payload_ref = excluded.payload_ref,
+                                validated_at = excluded.validated_at",
+                        )
+                        .bind(video_id)
+                        .bind(node_key)
+                        .bind(index.to_string())
+                        .bind(source_version)
+                        .bind(&chunk_hash)
+                        .bind(&text)
+                        .bind(now)
+                        .execute(&db.pool)
+                        .await;
+                        Ok((index, text))
+                    }
+                    Err(error) => {
+                        if error.is_permanent() || error.is_account_failure() {
+                            halted.store(true, Ordering::SeqCst);
+                        }
+                        Err((index, error))
+                    }
+                }
+            }
+        })
+        .buffered(crate::scheduler::DIGEST_AND_REVIEW_CONCURRENCY);
+
+    let mut completed_parts: Vec<(usize, String)> = Vec::with_capacity(total);
+    let mut first_error: Option<(usize, AppError)> = None;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok((index, text)) => {
+                completed_parts.push((index, text));
+                let done = completed_parts.len();
+                report(
+                    progress,
+                    done as f64 / total as f64,
+                    &format!("压缩长讲稿 {done}/{total} 块"),
+                );
+            }
+            Err((index, error)) => {
+                let replace = match &first_error {
+                    None => true,
+                    Some((_, prev)) => {
+                        !prev.is_permanent() && (error.is_permanent() || error.is_account_failure())
+                    }
+                };
+                if replace {
+                    first_error = Some((index, error));
+                }
+            }
+        }
+    }
+
+    if let Some((index, error)) = first_error {
+        return Err(error
+            .rewrap(format!(
+                "讲稿提要第 {}/{total} 块失败，整份作废（缺一块会让五个产物都漏掉那一段）：{error}",
+                index + 1
+            ))
+            .with_account_profile(profile_id));
+    }
+    if completed_parts.len() != total {
+        return Err(AppError::Pipeline(format!(
+            "讲稿提要块数不完整（{}/{total}），整份作废",
+            completed_parts.len()
+        )));
+    }
+    completed_parts.sort_by_key(|(index, _)| *index);
+    let parts: Vec<String> = completed_parts.into_iter().map(|(_, text)| text).collect();
     Ok(parts.join("\n\n"))
 }
 
@@ -717,17 +1209,22 @@ async fn build_digest(
 async fn digest_one_chunk(provider: &Provider, model: &str, chunk: &str) -> AppResult<String> {
     let mut attempt = 0u32;
     loop {
-        let outcome = provider
-            .complete(&crate::llm::prompts::digest_request(model, chunk))
-            .await
-            .and_then(|response| {
-                let text = response.content.trim().to_string();
-                if text.is_empty() {
-                    Err(AppError::Other("模型对这一块返回了空提要".into()))
-                } else {
-                    Ok(text)
-                }
-            });
+        let outcome = {
+            let _permit = crate::scheduler::ResourceScheduler::global()
+                .acquire_background_llm(model)
+                .await;
+            provider
+                .complete(&crate::llm::prompts::digest_request(model, chunk))
+                .await
+        }
+        .and_then(|response| {
+            let text = response.content.trim().to_string();
+            if text.is_empty() {
+                Err(AppError::Other("模型对这一块返回了空提要".into()))
+            } else {
+                Ok(text)
+            }
+        });
         match outcome {
             Ok(text) => return Ok(text),
             // 余额不足、密钥不对这类错误再等三轮也是同一句话。退避是为抖动准备的，
@@ -749,6 +1246,20 @@ async fn digest_one_chunk(provider: &Provider, model: &str, chunk: &str) -> AppR
     }
 }
 
+async fn resolve_lecture_input(
+    db: &Db,
+    provider: &Provider,
+    model: &str,
+    video_id: &str,
+    prepared: Option<&PreparedLecture>,
+    progress: Progress<'_>,
+) -> AppResult<LectureInput> {
+    match prepared {
+        Some(prep) => budgeted_context_from_prepared(db, provider, model, prep, progress).await,
+        None => budgeted_context(db, provider, model, video_id, progress).await,
+    }
+}
+
 pub async fn generate_chapters(
     db: &Db,
     provider: &Provider,
@@ -756,19 +1267,69 @@ pub async fn generate_chapters(
     video_id: &str,
     progress: Progress<'_>,
 ) -> AppResult<usize> {
+    generate_chapters_with_prepared(db, provider, model, video_id, None, progress).await
+}
+
+pub async fn generate_chapters_with_prepared(
+    db: &Db,
+    provider: &Provider,
+    model: &str,
+    video_id: &str,
+    prepared: Option<&PreparedLecture>,
+    progress: Progress<'_>,
+) -> AppResult<usize> {
     report(progress, AT_CONTEXT, "准备讲稿");
-    // 提要占进度条的前半截；短讲稿不压提要，这一段会一闪而过。
     let prep = scoped(progress, AT_CONTEXT, AT_REQUEST);
-    let input = budgeted_context(db, provider, model, video_id, Some(&prep)).await?;
+    let input =
+        resolve_lecture_input(db, provider, model, video_id, prepared, Some(&prep)).await?;
     let transcript = &input.context;
     let req = crate::llm::prompts::chapters_request(model, transcript);
     report(progress, AT_REQUEST, "正在请求模型划分章节");
-    let resp = provider.complete(&req).await?;
+    let resp = {
+        let _permit = crate::scheduler::ResourceScheduler::global()
+            .acquire_background_llm(model)
+            .await;
+        provider.complete(&req).await?
+    };
     report(progress, AT_PARSE, "解析章节");
-    let drafts = parse_chapters(&resp.content)?;
+    let drafts = match parse_chapters(&resp.content) {
+        Ok(drafts) => drafts,
+        Err(error) => {
+            tracing::warn!("章节第一次解析失败，要求模型补上时间: {error}");
+            let mut retry = req.clone();
+            retry
+                .messages
+                .push(crate::llm::ChatMessage::assistant(resp.content));
+            retry.messages.push(crate::llm::ChatMessage::user(
+                "上面的 JSON 不能用。每一项都必须带整数 start_ms 和 end_ms（毫秒）。\
+                 用讲稿行首的 [mm:ss] 换算，不要省略时间，不要改成别的字段名。\
+                 只重新输出 JSON 数组。",
+            ));
+            let retried = {
+                let _permit = crate::scheduler::ResourceScheduler::global()
+                    .acquire_background_llm(model)
+                    .await;
+                provider.complete(&retry).await?
+            };
+            parse_chapters(&retried.content)?
+        }
+    };
     report(progress, AT_STORE, "写入章节");
     let count = store_chapters(db, video_id, &drafts).await?;
-    record_artifact_source(db, video_id, "chapters", &input.fingerprint).await?;
+    let input_digest = short_hash(transcript);
+    let byte_size = serde_json::to_string(&drafts)
+        .map(|s| s.len())
+        .unwrap_or(0);
+    record_artifact_manifest(
+        db,
+        video_id,
+        "chapters",
+        &input.fingerprint,
+        model,
+        &input_digest,
+        byte_size,
+    )
+    .await?;
     Ok(count)
 }
 
@@ -779,16 +1340,33 @@ pub async fn generate_quiz(
     video_id: &str,
     progress: Progress<'_>,
 ) -> AppResult<()> {
+    generate_quiz_with_prepared(db, provider, model, video_id, None, progress).await
+}
+
+pub async fn generate_quiz_with_prepared(
+    db: &Db,
+    provider: &Provider,
+    model: &str,
+    video_id: &str,
+    prepared: Option<&PreparedLecture>,
+    progress: Progress<'_>,
+) -> AppResult<()> {
     report(progress, AT_CONTEXT, "准备讲稿");
-    // 提要占进度条的前半截；短讲稿不压提要，这一段会一闪而过。
     let prep = scoped(progress, AT_CONTEXT, AT_REQUEST);
-    let input = budgeted_context(db, provider, model, video_id, Some(&prep)).await?;
+    let input =
+        resolve_lecture_input(db, provider, model, video_id, prepared, Some(&prep)).await?;
     let transcript = &input.context;
     let req = crate::llm::prompts::quiz_request(model, transcript);
     report(progress, AT_REQUEST, "正在请求模型出题");
-    let resp = provider.complete(&req).await?;
+    let resp = {
+        let _permit = crate::scheduler::ResourceScheduler::global()
+            .acquire_background_llm(model)
+            .await;
+        provider.complete(&req).await?
+    };
     report(progress, AT_PARSE, "校验题目");
     let json = validate_quiz_json(&resp.content)?;
+    let byte_size = json.len();
     report(progress, AT_STORE, "写入题库");
     sqlx::query(
         "INSERT INTO quizzes(video_id,questions_json,generated_at) VALUES (?,?,?)
@@ -799,7 +1377,17 @@ pub async fn generate_quiz(
     .bind(chrono::Utc::now().timestamp_millis())
     .execute(&db.pool)
     .await?;
-    record_artifact_source(db, video_id, "quiz", &input.fingerprint).await?;
+    let input_digest = short_hash(transcript);
+    record_artifact_manifest(
+        db,
+        video_id,
+        "quiz",
+        &input.fingerprint,
+        model,
+        &input_digest,
+        byte_size,
+    )
+    .await?;
     Ok(())
 }
 
@@ -810,16 +1398,33 @@ pub async fn generate_mindmap(
     video_id: &str,
     progress: Progress<'_>,
 ) -> AppResult<()> {
+    generate_mindmap_with_prepared(db, provider, model, video_id, None, progress).await
+}
+
+pub async fn generate_mindmap_with_prepared(
+    db: &Db,
+    provider: &Provider,
+    model: &str,
+    video_id: &str,
+    prepared: Option<&PreparedLecture>,
+    progress: Progress<'_>,
+) -> AppResult<()> {
     report(progress, AT_CONTEXT, "准备讲稿");
-    // 提要占进度条的前半截；短讲稿不压提要，这一段会一闪而过。
     let prep = scoped(progress, AT_CONTEXT, AT_REQUEST);
-    let input = budgeted_context(db, provider, model, video_id, Some(&prep)).await?;
+    let input =
+        resolve_lecture_input(db, provider, model, video_id, prepared, Some(&prep)).await?;
     let transcript = &input.context;
     let req = crate::llm::prompts::mindmap_request(model, transcript);
     report(progress, AT_REQUEST, "正在请求模型生成脑图");
-    let md = provider.complete(&req).await?.content;
+    let md = {
+        let _permit = crate::scheduler::ResourceScheduler::global()
+            .acquire_background_llm(model)
+            .await;
+        provider.complete(&req).await?.content
+    };
     report(progress, AT_STORE, "写入脑图");
     let md = strip_code_fence(&md).to_string();
+    let byte_size = md.len();
     sqlx::query(
         "INSERT INTO mindmaps(video_id,markmap_md,generated_at) VALUES (?,?,?)
          ON CONFLICT(video_id) DO UPDATE SET markmap_md=excluded.markmap_md, generated_at=excluded.generated_at",
@@ -829,7 +1434,17 @@ pub async fn generate_mindmap(
     .bind(chrono::Utc::now().timestamp_millis())
     .execute(&db.pool)
     .await?;
-    record_artifact_source(db, video_id, "mindmap", &input.fingerprint).await?;
+    let input_digest = short_hash(transcript);
+    record_artifact_manifest(
+        db,
+        video_id,
+        "mindmap",
+        &input.fingerprint,
+        model,
+        &input_digest,
+        byte_size,
+    )
+    .await?;
     Ok(())
 }
 
@@ -840,16 +1455,33 @@ pub async fn generate_summary(
     video_id: &str,
     progress: Progress<'_>,
 ) -> AppResult<()> {
+    generate_summary_with_prepared(db, provider, model, video_id, None, progress).await
+}
+
+pub async fn generate_summary_with_prepared(
+    db: &Db,
+    provider: &Provider,
+    model: &str,
+    video_id: &str,
+    prepared: Option<&PreparedLecture>,
+    progress: Progress<'_>,
+) -> AppResult<()> {
     report(progress, AT_CONTEXT, "准备讲稿");
-    // 提要占进度条的前半截；短讲稿不压提要，这一段会一闪而过。
     let prep = scoped(progress, AT_CONTEXT, AT_REQUEST);
-    let input = budgeted_context(db, provider, model, video_id, Some(&prep)).await?;
+    let input =
+        resolve_lecture_input(db, provider, model, video_id, prepared, Some(&prep)).await?;
     let transcript = &input.context;
     let req = crate::llm::prompts::summary_request(model, transcript);
     report(progress, AT_REQUEST, "正在请求模型写摘要");
-    let md = provider.complete(&req).await?.content;
+    let md = {
+        let _permit = crate::scheduler::ResourceScheduler::global()
+            .acquire_background_llm(model)
+            .await;
+        provider.complete(&req).await?.content
+    };
     report(progress, AT_STORE, "写入摘要");
     let md = strip_code_fence(&md).to_string();
+    let byte_size = md.len();
     sqlx::query(
         "INSERT INTO summaries(video_id,content_md,generated_at) VALUES (?,?,?)
          ON CONFLICT(video_id) DO UPDATE SET content_md=excluded.content_md, generated_at=excluded.generated_at",
@@ -859,7 +1491,17 @@ pub async fn generate_summary(
     .bind(chrono::Utc::now().timestamp_millis())
     .execute(&db.pool)
     .await?;
-    record_artifact_source(db, video_id, "summary", &input.fingerprint).await?;
+    let input_digest = short_hash(transcript);
+    record_artifact_manifest(
+        db,
+        video_id,
+        "summary",
+        &input.fingerprint,
+        model,
+        &input_digest,
+        byte_size,
+    )
+    .await?;
     Ok(())
 }
 
@@ -951,24 +1593,49 @@ pub async fn generate_notes(
     video_id: &str,
     progress: Progress<'_>,
 ) -> AppResult<()> {
+    generate_notes_with_prepared(db, provider, model, video_id, None, progress).await
+}
+
+pub async fn generate_notes_with_prepared(
+    db: &Db,
+    provider: &Provider,
+    model: &str,
+    video_id: &str,
+    prepared: Option<&PreparedLecture>,
+    progress: Progress<'_>,
+) -> AppResult<()> {
     // Capture only the user-owned fields. AI metadata may legitimately change in
     // parallel, but any manual note save during this request must win.
     let edit_snapshot = capture_notes_edit_snapshot(db, video_id).await?;
     report(progress, AT_CONTEXT, "准备讲稿");
-    // 提要占进度条的前半截；短讲稿不压提要，这一段会一闪而过。
     let prep = scoped(progress, AT_CONTEXT, AT_REQUEST);
-    let input = budgeted_context(db, provider, model, video_id, Some(&prep)).await?;
+    let input =
+        resolve_lecture_input(db, provider, model, video_id, prepared, Some(&prep)).await?;
     let transcript = &input.context;
     let req = crate::llm::prompts::notes_request(model, transcript);
     report(progress, AT_REQUEST, "正在请求模型整理笔记");
-    let md = provider.complete(&req).await?.content;
+    let md = {
+        let _permit = crate::scheduler::ResourceScheduler::global()
+            .acquire_background_llm(model)
+            .await;
+        provider.complete(&req).await?.content
+    };
     report(progress, AT_STORE, "写入笔记");
     let md = strip_code_fence(&md).to_string();
+    let byte_size = md.len();
     let now = chrono::Utc::now().timestamp_millis();
-    // 重新生成时清掉用户编辑过的 content_json，否则它会盖住新生成的 content_md
-    //（cmd_get_notes 优先返回 content_json），表现为「点了生成却没变化」。
     store_generated_notes_if_unchanged(db, video_id, &md, &edit_snapshot, now).await?;
-    record_artifact_source(db, video_id, "notes", &input.fingerprint).await?;
+    let input_digest = short_hash(transcript);
+    record_artifact_manifest(
+        db,
+        video_id,
+        "notes",
+        &input.fingerprint,
+        model,
+        &input_digest,
+        byte_size,
+    )
+    .await?;
     Ok(())
 }
 
@@ -1407,6 +2074,46 @@ mod tests {
     }
 
     #[test]
+    fn parses_chapters_from_mmss_when_start_ms_is_missing() {
+        let raw = r#"[
+  {
+    "title": "阴阳",
+    "summary": "讲阴阳",
+    "start": "01:05",
+    "end": "02:00"
+  }
+]"#;
+        let drafts = parse_chapters(raw).unwrap();
+        assert_eq!(drafts[0].start_ms, 65_000);
+        assert_eq!(drafts[0].end_ms, 120_000);
+    }
+
+    #[test]
+    fn rejects_chapters_with_missing_times_instead_of_dropping_them() {
+        for (missing, raw) in [
+            (
+                "start_ms",
+                r#"[{"title":"缺开始","end_ms":1000},{"title":"完整","start_ms":1000,"end_ms":2000}]"#,
+            ),
+            (
+                "end_ms",
+                r#"[{"title":"完整","start_ms":0,"end_ms":1000},{"title":"缺结束","start_ms":1000}]"#,
+            ),
+        ] {
+            let error = parse_chapters(raw).unwrap_err();
+            assert!(error.to_string().contains(missing));
+        }
+    }
+
+    #[test]
+    fn parses_chapters_with_camel_case_times_and_numeric_strings() {
+        let raw = r#"{"chapters":[{"title":"开场","startMs":"65000","endMs":120000}]}"#;
+        let drafts = parse_chapters(raw).unwrap();
+        assert_eq!(drafts[0].start_ms, 65_000);
+        assert_eq!(drafts[0].end_ms, 120_000);
+    }
+
+    #[test]
     fn parses_chapters_array() {
         let c = r#"[{"title":"A","summary":"s","start_ms":0,"end_ms":1000}]"#;
         let drafts = parse_chapters(c).unwrap();
@@ -1517,6 +2224,91 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count.0, 1);
+    }
+
+    #[tokio::test]
+    async fn generate_chapters_repairs_missing_times_once_before_storing() {
+        let (db, vid, _d) = seed_video_with_transcript().await;
+        let provider = Provider::Scripted {
+            steps: std::sync::Mutex::new(
+                [
+                    r#"[{"title":"开场","start_ms":0,"end_ms":1000},{"title":"主题","end_ms":5000}]"#,
+                    r#"[{"title":"开场","start_ms":0,"end_ms":1000},{"title":"主题","start_ms":1000,"end_ms":5000}]"#,
+                ]
+                .into_iter()
+                .map(|content| crate::llm::ChatResponse {
+                    content: content.into(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                })
+                .collect(),
+            ),
+        };
+
+        let count = generate_chapters(&db, &provider, "m", &vid, None)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+        let titles: Vec<String> =
+            sqlx::query_scalar("SELECT title FROM chapters WHERE video_id=? ORDER BY order_index")
+                .bind(&vid)
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(titles, vec!["开场", "主题"]);
+        let Provider::Scripted { steps } = &provider else {
+            unreachable!();
+        };
+        assert!(steps.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn generate_chapters_stops_after_one_failed_repair_and_keeps_existing() {
+        let (db, vid, _d) = seed_video_with_transcript().await;
+        store_chapters(
+            &db,
+            &vid,
+            &[ChapterDraft {
+                title: "原章节".into(),
+                summary: String::new(),
+                start_ms: 0,
+                end_ms: 5000,
+            }],
+        )
+        .await
+        .unwrap();
+        let provider = Provider::Scripted {
+            steps: std::sync::Mutex::new(
+                [
+                    r#"[{"title":"缺时间"}]"#,
+                    r#"[{"title":"仍缺时间"}]"#,
+                    r#"[{"title":"不应再调用","start_ms":0,"end_ms":5000}]"#,
+                ]
+                .into_iter()
+                .map(|content| crate::llm::ChatResponse {
+                    content: content.into(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                })
+                .collect(),
+            ),
+        };
+
+        let error = generate_chapters(&db, &provider, "m", &vid, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("start_ms"));
+        let titles: Vec<String> =
+            sqlx::query_scalar("SELECT title FROM chapters WHERE video_id=? ORDER BY order_index")
+                .bind(&vid)
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(titles, vec!["原章节"]);
+        let Provider::Scripted { steps } = &provider else {
+            unreachable!();
+        };
+        assert_eq!(steps.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1766,5 +2558,68 @@ mod tests {
         assert_eq!(row.0.as_deref(), Some(manual));
         assert_eq!(row.1.as_deref(), Some("# 上一版 AI 笔记"));
         assert_eq!(row.2, Some(2_000));
+    }
+
+    #[tokio::test]
+    async fn artifact_manifest_ready_tracks_fingerprint_and_invalidates_on_edit() {
+        let (db, vid, _d) = seed_video_with_transcript().await;
+        let prepared = prepare_lecture(&db, &vid).await.unwrap();
+        assert!(
+            !is_artifact_manifest_ready(&db, &vid, "summary", &prepared.fingerprint).await,
+            "生成前不应标为就绪"
+        );
+        generate_summary_with_prepared(
+            &db,
+            &Provider::Mock {
+                canned: "核心摘要".into(),
+            },
+            "mock-model",
+            &vid,
+            Some(&prepared),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            is_artifact_manifest_ready(&db, &vid, "summary", &prepared.fingerprint).await,
+            "生成后同一讲稿指纹应命中就绪缓存"
+        );
+        sqlx::query("UPDATE transcripts SET text='修改后的讲稿' WHERE video_id=?")
+            .bind(&vid)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let next_prepared = prepare_lecture(&db, &vid).await.unwrap();
+        assert!(
+            !is_artifact_manifest_ready(&db, &vid, "summary", &next_prepared.fingerprint).await,
+            "讲稿改动后旧清单不应再算就绪"
+        );
+    }
+
+    #[test]
+    fn split_lecture_on_boundaries_prefers_slide_transitions_and_adds_continuity_header() {
+        let lecture = concat!(
+            "[00:00] 第一页讲解上半部分内容足够长以达到四分之三阈值\n",
+            "[00:30] 第一页讲解下半部分推导结束\n",
+            "[01:00] (板书) 第二页标题与核心公式\n",
+            "[01:10] 第二页展开讲解与例题说明"
+        );
+        let chunks = split_lecture_on_boundaries(lecture, 60);
+        assert_eq!(chunks.len(), 2, "应在 (板书) 换页前切开: {chunks:?}");
+        assert!(
+            !chunks[0].contains("(板书)"),
+            "第一块不应吞入第二页的板书行: {}",
+            chunks[0]
+        );
+        assert!(
+            chunks[1].starts_with("[前文衔接（只读参考，勿重复摘录）] [00:30] 第一页讲解下半部分推导结束"),
+            "第二块应附带上一块末行只读衔接: {}",
+            chunks[1]
+        );
+        assert!(
+            chunks[1].contains("[01:00] (板书) 第二页标题与核心公式"),
+            "第二块正文应从换页板书开始: {}",
+            chunks[1]
+        );
     }
 }

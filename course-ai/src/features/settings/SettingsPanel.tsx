@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { ChevronLeft, ChevronRight, Terminal } from "lucide-react";
 import { Button } from "@/ui/button";
 import { Modal } from "@/ui/dialog";
+import { JevSettings } from "./JevSettings";
 import { LlmSettingsPanel, type LlmSettingsActions } from "./LlmSettingsPanel";
 import { useContainerWidth } from "@/lib/useContainerWidth";
 import { CATEGORY_META, SETTINGS_CATEGORIES, type SettingsCategory } from "./categories";
@@ -154,10 +155,10 @@ export function SettingsPanel({
   return (
     <div
       ref={settingsRef}
-      className="relative flex h-full min-h-0 flex-1 flex-col bg-[var(--surface-app)] text-[var(--text-normal)]"
+      className="relative flex h-full min-h-0 flex-1 flex-col bg-transparent text-[var(--text-normal)]"
     >
       {/* 头部 */}
-      <header className="flex flex-none items-center gap-3 border-b border-[var(--border-subtle)] bg-[var(--surface-header)] px-5 py-3.5">
+      <header className="flex flex-none items-center gap-3 border-b border-[var(--border-faint)] bg-[color-mix(in_srgb,var(--bg-app)_88%,transparent)] px-5 py-3.5 backdrop-blur-[22px]">
         <button
           aria-label={t("settings.back")}
           onClick={onHeaderBack}
@@ -173,7 +174,7 @@ export function SettingsPanel({
         {!compact && (
           <nav
             aria-label={t("settings.category")}
-            className="flex w-52 flex-none flex-col gap-0.5 overflow-y-auto border-r border-[var(--border-subtle)] bg-[var(--surface-sidebar)] p-3"
+            className="flex w-52 flex-none flex-col gap-0.5 overflow-y-auto border-r border-[var(--border-faint)] bg-transparent p-3"
           >
             {categories.map((key) => {
               const meta = CATEGORY_META[key];
@@ -183,15 +184,16 @@ export function SettingsPanel({
                   key={key}
                   onClick={() => requestSettingsExit({ kind: "category", category: key })}
                   aria-current={active ? "page" : undefined}
-                  className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left ca-t-sm transition ${
+                  className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left ca-t-sm transition ${
                     active
                       ? "bg-[var(--accent-weak)] font-medium text-[var(--accent-text)]"
                       : "text-[var(--text-normal)] hover:bg-[var(--surface-card-hover)]"
                   }`}
                 >
                   <span
-                    className="grid h-6 w-6 flex-none place-items-center rounded-[6px] text-white"
-                    style={{ background: meta.tint }}
+                    className={`grid h-5 w-5 flex-none place-items-center ${
+                      active ? "text-[var(--accent-text)]" : "text-[var(--text-muted)]"
+                    }`}
                   >
                     {meta.icon}
                   </span>
@@ -205,7 +207,7 @@ export function SettingsPanel({
         {compact && !inDetail ? (
           <nav
             aria-label={t("settings.category")}
-            className="min-h-0 flex-1 overflow-y-auto px-4 py-5"
+            className="min-h-0 flex-1 overflow-y-auto bg-[var(--glass-reading-mask)] px-4 py-5"
           >
             <div className="mx-auto max-w-2xl divide-y divide-[var(--border-faint)] overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)]">
               {categories.map((key) => {
@@ -216,10 +218,7 @@ export function SettingsPanel({
                     onClick={() => requestSettingsExit({ kind: "category", category: key })}
                     className="flex min-h-[52px] w-full items-center gap-3 px-4 py-3 text-left transition hover:bg-[var(--surface-card-hover)] active:bg-[var(--surface-card-active)]"
                   >
-                    <span
-                      className="grid h-7 w-7 flex-none place-items-center rounded-[7px] text-white"
-                      style={{ background: meta.tint }}
-                    >
+                    <span className="grid h-6 w-6 flex-none place-items-center text-[var(--text-muted)]">
                       {meta.icon}
                     </span>
                     <span className="flex-1 ca-t-md text-[var(--text-strong)]">
@@ -232,7 +231,7 @@ export function SettingsPanel({
             </div>
           </nav>
         ) : (
-          <div className={`min-h-0 flex-1 overflow-y-auto ${compact ? "px-4 py-5" : "px-8 py-6"}`}>
+          <div className={`min-h-0 flex-1 overflow-y-auto bg-[var(--glass-reading-mask)] ${compact ? "px-4 py-5" : "px-8 py-6"}`}>
             <div className="mx-auto max-w-2xl">
               {!compact && (
                 <h2 className="mb-5 ca-t-xl font-semibold tracking-[-0.02em] text-[var(--text-strong)]">
@@ -264,14 +263,17 @@ export function SettingsPanel({
               {activeCategory === "storage" && <StorageSection form={form} />}
               {activeCategory === "asr" && <AsrSection form={form} />}
               {activeCategory === "llm" && (
-                <Group header={t("settings.llm.profilesGroup")}>
-                  <StackRow>
-                    <LlmSettingsPanel
-                      onDirtyChange={setLlmDirty}
-                      onRegisterActions={registerLlmActions}
-                    />
-                  </StackRow>
-                </Group>
+                <>
+                  <Group header={t("settings.llm.profilesGroup")}>
+                    <StackRow>
+                      <LlmSettingsPanel
+                        onDirtyChange={setLlmDirty}
+                        onRegisterActions={registerLlmActions}
+                      />
+                    </StackRow>
+                  </Group>
+                  <JevSettings />
+                </>
               )}
               {activeCategory === "courseware" && <CoursewareSection form={form} />}
               {activeCategory === "dev" && (

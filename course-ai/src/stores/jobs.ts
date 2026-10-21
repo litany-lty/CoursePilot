@@ -20,17 +20,34 @@ interface State {
 export const useJobs = create<State>((set) => ({
   byVideo: {},
   setOne: (u) =>
-    set((s) => ({
-      byVideo: {
-        ...s.byVideo,
-        [u.video_id]: {
-          ...(s.byVideo[u.video_id] || {}),
-          [u.stage]: { ...u, updatedAt: Date.now() },
+    set((s) => {
+      const videoJobs = s.byVideo[u.video_id];
+      const prev = videoJobs?.[u.stage];
+      if (
+        prev &&
+        u.status === "running" &&
+        prev.status === "running" &&
+        prev.job_id === u.job_id &&
+        prev.message === u.message &&
+        u.progress > 0.02 &&
+        u.progress < 0.99 &&
+        Math.abs(prev.progress - u.progress) < 0.01
+      ) {
+        return s;
+      }
+      return {
+        byVideo: {
+          ...s.byVideo,
+          [u.video_id]: {
+            ...(videoJobs || {}),
+            [u.stage]: { ...u, updatedAt: Date.now() },
+          },
         },
-      },
-    })),
+      };
+    }),
   resetVideo: (id) =>
     set((s) => {
+      if (!(id in s.byVideo)) return s;
       const copy = { ...s.byVideo };
       delete copy[id];
       return { byVideo: copy };

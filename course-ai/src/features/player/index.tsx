@@ -7,11 +7,27 @@ import { useTranslation } from "react-i18next";
 import { cropStyle } from "@/lib/blackBars";
 import { useSilenceSkip } from "@/lib/useSilenceSkip";
 import { useSmartRate } from "@/lib/useSmartRate";
+import {
+  buildAttentionZones,
+  DEFAULT_SPEECH_CPS,
+  deriveOverviewKeyMarks,
+  effectiveVolumeAt,
+  FILLER_MAX_PLAYBACK_RATE,
+  markAt,
+  measureMarkSpeechCps,
+  nextMarkBoundaryMs,
+  resolveMarkPlaybackRate,
+  resolvePlaybackMarks,
+  smoothPlaybackRateStep,
+  smoothVolumeStep,
+  type AttentionZone,
+  type PlaybackMark,
+} from "@/lib/playbackMarks";
 import { ipc } from "@/lib/ipc";
 import { useVideoCrop } from "./useVideoCrop";
 import { posKey, durKey, syncPlaybackProgress } from "@/lib/playback";
 import { isIOS } from "@/lib/platform";
-import { findActiveSegmentIndex } from "@/lib/transcript";
+import { findActiveSegmentIndex, resolveActiveCaptionText } from "@/lib/transcript";
 import type { DanmakuEntry, TranscriptSegment } from "@/lib/types";
 import { useWatchLogger } from "@/lib/useWatchLogger";
 import { usePlayer } from "@/stores/player";
@@ -20,6 +36,7 @@ import { CaptionOverlay } from "./CaptionOverlay";
 import { Controls } from "./Controls";
 import { DanmakuOverlay } from "./DanmakuOverlay";
 import { useCaptionPrefs } from "@/stores/captionPrefs";
+import { Button } from "@/ui/button";
 import { ProgressBar } from "./ProgressBar";
 
 // 距片尾 15s 内不再续播（视为看完），从头开始。
@@ -32,10 +49,11 @@ const SCRUB_MS_PER_PIXEL = 100;
 const BRIGHTNESS_STEP = 0.0025;
 const VOLUME_STEP = 0.0025;
 const APPLE_MAX_PLAYBACK_RATE = 2;
-const PLAYBACK_RATE_KEY = "course-ai-playback-rate";
-const DANMAKU_ENABLED_KEY = "course-ai-danmaku-enabled";
+const PLAYBACK_RATE_KEY = "quick-learning-playback-rate";
+const DANMAKU_ENABLED_KEY = "quick-learning-danmaku-enabled";
 const SUPPORTED_PLAYBACK_RATES = new Set([0.5, 0.75, 1, 1.25, 1.5, 2]);
 const EMPTY_TRANSCRIPT_SEGMENTS: TranscriptSegment[] = [];
+const EMPTY_PLAYBACK_MARKS: PlaybackMark[] = [];
 const EMPTY_DANMAKU: DanmakuEntry[] = [];
 
 function loadPlaybackRate() {
@@ -83,6 +101,24 @@ function usesApplePlaybackEngine() {
   );
 }
 
+/**
+ * 始终开启「变速不变调」（preservesPitch / webkitPreservesPitch / mozPreservesPitch），
+ * 确保在 0.9x 重点慢放及 1.8x~3.5x 无用段加速播放时保留原始人声基频，避免出现「小黄人」尖锐变调。
+ */
+function applyPreservesPitch(video: HTMLVideoElement, preserve: boolean) {
+  video.preservesPitch = preserve;
+  const legacyVideo = video as HTMLVideoElement & {
+    webkitPreservesPitch?: boolean;
+    mozPreservesPitch?: boolean;
+  };
+  if ("webkitPreservesPitch" in legacyVideo) {
+    legacyVideo.webkitPreservesPitch = preserve;
+  }
+  if ("mozPreservesPitch" in legacyVideo) {
+    legacyVideo.mozPreservesPitch = preserve;
+  }
+}
+
 type GestureMode = "idle" | "brightness" | "volume" | "scrub";
 
 type GestureState = {
@@ -107,20 +143,28 @@ export function VideoPlayer({
   videoId,
   immersive = false,
   onFullscreenChange,
+  onNextEpisode,
+  onOpenPractice,
 }: {
   src: string;
   videoId: string;
   immersive?: boolean;
   onFullscreenChange?: (fullscreen: boolean) => void;
+  /** 片尾动作：只在用户点击时前进，默认不自动连播。 */
+  onNextEpisode?: () => void;
+  onOpenPractice?: () => void;
 }) {
   const { t } = useTranslation();
   const regionRef = useRef<HTMLDivElement>(null);
   const controlsRef = useRef<HTMLDivElement>(null);
   const ref = useRef<HTMLVideoElement>(null);
-  // 控制栏实测高度：字幕据此在控制栏显示时上移，浮在其上方（控制栏悬浮遮住舞台底部）。
-  const [controlsHeight, setControlsHeight] = useState(0);
   const lastSavedRef = useRef(0);
   const [playing, setPlaying] = useState(false);
+  // 片尾动作卡：播放结束时常驻，直到用户选择重播/下一集/练习或关闭。
+  const [ended, setEnded] = useState(false);
+  useEffect(() => {
+    setEnded(false);
+  }, [videoId]);
   // 把「播放中时长」记入学习事件日志（供仪表盘统计 / 间隔重复排期）。
   useWatchLogger(videoId, playing);
   // 离开/切换视频时把进度同步进库（暂停时也同步一次，见 onPause）。
@@ -143,14 +187,15 @@ export function VideoPlayer({
     },
     [onFullscreenChange],
   );
-  // 控制栏可见性：桌面默认收起、悬停视频后展开；沉浸式（手机）进入时先显示一下、
-  // 随后自动隐藏，之后点视频切换。
+  // 控制栏可见性：常态桌面稳定可见且暂停常显；全屏或沉浸式（手机）在播放中 3 秒无操作才收起（v3 D02 / §6.3）。
   const [controlsVisible, setControlsVisible] = useState(true);
-  const [desktopControlsVisible, setDesktopControlsVisible] = useState(false);
+  const [desktopControlsVisible, setDesktopControlsVisible] = useState(true);
   const hideControlsTimer = useRef<number | undefined>(undefined);
   const desktopHideTimer = useRef<number | undefined>(undefined);
+  const lastMousePosRef = useRef<{ x: number; y: number } | null>(null);
   // 去黑边：状态、后台探测、stageBox 几何全在 hook 里，播放器只管把结果套到 video 上。
   const {
+    aspect,
     cropOn,
     cropInsets,
     cropNotice,
@@ -210,33 +255,232 @@ export function VideoPlayer({
   const [danmakuOn, setDanmakuOn] = useState(loadDanmakuEnabled);
   // 查询 pending 时保持同一个空数组引用，避免智能倍率计划被当作“新文稿”反复重建。
   const segments = queriedSegments ?? EMPTY_TRANSCRIPT_SEGMENTS;
+  const { data: playbackMarks } = useQuery({
+    queryKey: qk.playbackMarks(videoId),
+    queryFn: () => ipc.playbackMarks.list(videoId),
+  });
+  const { data: queriedSummary } = useQuery({
+    queryKey: qk.artifact("summary", videoId),
+    queryFn: () => ipc.ai?.getSummary?.(videoId) ?? Promise.resolve(null),
+  });
+  const { data: queriedChapters } = useQuery({
+    queryKey: qk.artifact("chapters", videoId),
+    queryFn: () => ipc.ai?.getChapters?.(videoId) ?? Promise.resolve([]),
+  });
+  // 字幕跳转用：始终持有按 start_ms 排好序的最新分句，供键盘处理器读取（避免闭包过期）。
+  const sortedSegments = useMemo(
+    () => [...segments].sort((a, b) => a.start_ms - b.start_ms),
+    [segments],
+  );
+  const rawMarks = useMemo(
+    () => resolvePlaybackMarks(playbackMarks ?? EMPTY_PLAYBACK_MARKS, sortedSegments),
+    [playbackMarks, sortedSegments],
+  );
+  const [activeMark, setActiveMark] = useState<AttentionZone | null>(null);
+  const appliedEffectiveVolumeRef = useRef<number | null>(null);
   const applePlaybackEngine = useMemo(usesApplePlaybackEngine, []);
   const smartRate = useSmartRate(segments, {
     resetKey: videoId,
     maxEffectiveRate: applePlaybackEngine ? APPLE_MAX_PLAYBACK_RATE : undefined,
   });
-  const effectiveRate = applePlaybackEngine
-    ? Math.min(APPLE_MAX_PLAYBACK_RATE, rate * smartRate.multiplier)
-    : rate * smartRate.multiplier;
-  // 字幕跳转用：始终持有按 start_ms 排好序的最新分句，供键盘处理器读取（避免闭包过期）。
-  const sortedSegments = useMemo(
-    () => [...segments].sort((a, b) => a.start_ms - b.start_ms),
-    [segments],
+  const activeMarkCps = useMemo(
+    () =>
+      activeMark
+        ? (activeMark.cps ?? measureMarkSpeechCps(activeMark, sortedSegments))
+        : DEFAULT_SPEECH_CPS,
+    [activeMark, sortedSegments],
+  );
+  const activeMarkRate = useMemo(
+    () =>
+      activeMark
+        ? resolveMarkPlaybackRate(activeMark, {
+            baseRate: rate,
+            cps: activeMarkCps,
+            maxRate: applePlaybackEngine ? APPLE_MAX_PLAYBACK_RATE : FILLER_MAX_PLAYBACK_RATE,
+          })
+        : rate,
+    [activeMark, rate, activeMarkCps, applePlaybackEngine],
+  );
+  const fillerPlaying = activeMark?.kind === "filler";
+  const keyPlaying = activeMark?.kind === "key";
+  const effectiveRate = activeMark
+    ? activeMarkRate
+    : applePlaybackEngine
+      ? Math.min(APPLE_MAX_PLAYBACK_RATE, rate * smartRate.multiplier)
+      : rate * smartRate.multiplier;
+  const overviewKeyMarks = useMemo(
+    () =>
+      deriveOverviewKeyMarks({
+        summary: queriedSummary,
+        chapters: queriedChapters,
+        segments: sortedSegments,
+        fallbackMarks: rawMarks,
+      }),
+    [queriedSummary, queriedChapters, sortedSegments, rawMarks],
+  );
+  const marks = useMemo(
+    () =>
+      buildAttentionZones({
+        rawMarks,
+        overviewKeyMarks,
+        segments: sortedSegments,
+      }),
+    [rawMarks, overviewKeyMarks, sortedSegments],
   );
   const segmentsRef = useRef<typeof segments>([]);
   useEffect(() => {
     segmentsRef.current = sortedSegments;
   }, [sortedSegments]);
 
-  // 跟随播放进度更新字幕：订阅播放器 store，但只在字幕文本变化时才 setState，
-  // 避免每个 currentMs tick 都重渲染。
+  const activeMarkRef = useRef<AttentionZone | null>(null);
+  const lastExitedMarkRef = useRef<AttentionZone | null>(null);
+  const maxForwardMsRef = useRef<number>(0);
+  const volumeRef = useRef(volume);
+  const mutedRef = useRef(muted);
+  const marksRef = useRef(marks);
+  volumeRef.current = volume;
+  mutedRef.current = muted;
+  marksRef.current = marks;
+
+  const syncSmoothVolume = (ms: number, mark: AttentionZone | null, immediate = false) => {
+    const video = ref.current;
+    if (!video) return false;
+    const hasMarks = marksRef.current.length > 0;
+    const effectiveMs = mark ? Math.max(ms, mark.start_ms) : ms;
+    const targetVolume = effectiveVolumeAt(volumeRef.current, mark, effectiveMs, hasMarks);
+    const nextVolume =
+      immediate || appliedEffectiveVolumeRef.current === null
+        ? targetVolume
+        : smoothVolumeStep(appliedEffectiveVolumeRef.current, targetVolume);
+    if (
+      appliedEffectiveVolumeRef.current === null ||
+      Math.abs(video.volume - nextVolume) >= 1e-3
+    ) {
+      appliedEffectiveVolumeRef.current = nextVolume;
+      video.volume = nextVolume;
+    }
+    const nextMuted = mutedRef.current || volumeRef.current === 0;
+    if (video.muted !== nextMuted) {
+      video.muted = nextMuted;
+    }
+    return Math.abs(nextVolume - targetVolume) >= 1e-3;
+  };
+
+  useEffect(() => {
+    activeMarkRef.current = null;
+    lastExitedMarkRef.current = null;
+    maxForwardMsRef.current = 0;
+  }, [videoId]);
+
+  useEffect(() => {
+    const resolveStableMark = (ms: number): AttentionZone | null => {
+      const prevMax = maxForwardMsRef.current;
+      if (prevMax - ms > 2500) {
+        activeMarkRef.current = null;
+        lastExitedMarkRef.current = null;
+        maxForwardMsRef.current = ms;
+      } else if (ms > prevMax) {
+        maxForwardMsRef.current = ms;
+      }
+
+      const candidate = markAt(marks, ms);
+      const prevActive = activeMarkRef.current;
+      const prevExited = lastExitedMarkRef.current;
+
+      // 防止 AVPlayer 在退出标记切回常速瞬间因音画时钟重对齐（回跳 0.5~2s）再次落回刚播完的标记段导致循环重播两次。
+      if (
+        candidate &&
+        prevExited &&
+        candidate.start_ms === prevExited.start_ms &&
+        candidate.end_ms === prevExited.end_ms &&
+        ms >= prevExited.end_ms - 2500
+      ) {
+        return null;
+      }
+
+      // 防止刚进入标记段切倍速瞬间因时钟微幅回跳（<=2.5s）掉出标记段引发倍速来回震荡。
+      if (
+        !candidate &&
+        prevActive &&
+        ms < prevActive.start_ms &&
+        prevActive.start_ms - ms <= 2500
+      ) {
+        return prevActive;
+      }
+
+      if (prevActive && (!candidate || candidate.start_ms !== prevActive.start_ms)) {
+        if (ms >= prevActive.end_ms - 250) {
+          lastExitedMarkRef.current = prevActive;
+        }
+      }
+      activeMarkRef.current = candidate;
+      return candidate;
+    };
+
+    const compute = (ms: number, immediateVolume = false) => {
+      const next = resolveStableMark(ms);
+      setActiveMark((prev) =>
+        prev?.start_ms === next?.start_ms &&
+        prev?.end_ms === next?.end_ms &&
+        prev?.kind === next?.kind &&
+        prev?.label === next?.label
+          ? prev
+          : next,
+      );
+      return syncSmoothVolume(ms, next, immediateVolume);
+    };
+    compute(usePlayer.getState().currentMs, true);
+    const unsubscribe = usePlayer.subscribe((state, previousState) => {
+      if (state.currentMs !== previousState.currentMs) {
+        const jumped = Math.abs(state.currentMs - previousState.currentMs) > 600;
+        compute(state.currentMs, jumped);
+      }
+    });
+    if (!playing || marks.length === 0) {
+      return unsubscribe;
+    }
+    let timerId: number | undefined;
+    const scheduleNextTick = () => {
+      const video = ref.current;
+      let delayMs = 120;
+      if (video && !video.paused && !video.seeking && !seekingResumeRef.current) {
+        const rawMs = Math.floor(video.currentTime * 1000);
+        if (Number.isFinite(rawMs) && rawMs > 0) {
+          const prevMax = maxForwardMsRef.current;
+          const ms = prevMax > rawMs && prevMax - rawMs <= 2500 ? prevMax : rawMs;
+          const settling = compute(ms, false);
+          if (!activeMarkRef.current && !settling) {
+            const nextBoundary = nextMarkBoundaryMs(marks, ms);
+            if (nextBoundary != null && nextBoundary > ms) {
+              const rateFactor = Math.max(0.5, effectiveRateRef.current || 1);
+              delayMs = Math.max(120, Math.min(1000, Math.floor((nextBoundary - ms) / rateFactor) - 60));
+            } else {
+              delayMs = 1000;
+            }
+          }
+        }
+      }
+      timerId = window.setTimeout(scheduleNextTick, delayMs);
+    };
+    timerId = window.setTimeout(scheduleNextTick, 120);
+    return () => {
+      unsubscribe();
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [marks, playing]);
+
+  // 跟随播放进度更新字幕：长文稿分段按说话时长自动切成单行短句，只在当前短句变化时 setState。
   useEffect(() => {
     const compute = (ms: number) => {
       const index = findActiveSegmentIndex(sortedSegments, ms);
-      const text = index >= 0 ? sortedSegments[index].text : undefined;
+      const seg = index >= 0 ? sortedSegments[index] : undefined;
+      const text = seg ? resolveActiveCaptionText(seg, ms) : undefined;
       setCaption((prev) => (prev === text ? prev : text));
+      const rawTranslated = seg ? translationByIdx.get(seg.segment_idx) : undefined;
       const translated =
-        index >= 0 ? translationByIdx.get(sortedSegments[index].segment_idx) : undefined;
+        seg && rawTranslated
+          ? resolveActiveCaptionText({ ...seg, text: rawTranslated }, ms, 28)
+          : undefined;
       setCaptionTranslation((prev) => (prev === translated ? prev : translated));
     };
     compute(usePlayer.getState().currentMs);
@@ -249,38 +493,157 @@ export function VideoPlayer({
     ref.current?.setAttribute("webkit-playsinline", "true");
   }, []);
 
-  // 跟踪控制栏高度，供字幕避让（控制栏内容/换行时高度会变）。
+  const seekingResumeRef = useRef(false);
+  const seekCleanupRef = useRef<(() => void) | null>(null);
+  const effectiveRateRef = useRef(effectiveRate);
   useEffect(() => {
-    const el = controlsRef.current;
-    if (!el) return;
-    const update = () => setControlsHeight(el.offsetHeight);
-    update();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+    effectiveRateRef.current = effectiveRate;
+  }, [effectiveRate]);
+
+  const performSeek = (targetMs: number, autoPlay = false) => {
+    const video = ref.current;
+    if (!video) return;
+    const durationSec = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
+    const targetSec = Math.min(durationSec, Math.max(0, targetMs / 1000));
+    const clampedMs = Math.floor(targetSec * 1000);
+    maxForwardMsRef.current = clampedMs;
+    lastExitedMarkRef.current = null;
+    activeMarkRef.current = markAt(marks, clampedMs);
+    lastSavedRef.current = targetSec;
+    setCurrentMs(clampedMs);
+
+    if (seekCleanupRef.current) {
+      seekCleanupRef.current();
+      seekCleanupRef.current = null;
+    }
+
+    const shouldResume = autoPlay || !video.paused || seekingResumeRef.current;
+
+    if (!applePlaybackEngine) {
+      seekingResumeRef.current = false;
+      video.currentTime = targetSec;
+      if (autoPlay && video.paused) {
+        void video.play()?.catch(() => {});
+      }
+      return;
+    }
+
+    // macOS WKWebView (AVPlayer) 面对长 GOP 课程视频（关键帧间隔可达 10~17s）跳转时，
+    // 解码目标帧可能需要 300~800ms。这里先静默 pause，保持当前 playbackRate 与 preservesPitch 不变
+    // （避免 seek 前后两次重建 AudioTimePitchAlgorithm 导致回退关键帧重播 1~2 秒），
+    // 待 seeked 真正完成（或非 seeking 状态）后再恢复 play。
+    if (shouldResume) {
+      seekingResumeRef.current = true;
+      if (!video.paused) {
+        video.pause();
+      }
+    }
+
+    let finished = false;
+    const finishSeek = () => {
+      if (finished) return;
+      finished = true;
+      video.removeEventListener("seeked", finishSeek);
+      window.clearTimeout(quickTimer);
+      window.clearTimeout(hardTimer);
+      seekCleanupRef.current = null;
+      maxForwardMsRef.current = Math.max(
+        clampedMs,
+        Math.floor((Number.isFinite(video.currentTime) ? video.currentTime : targetSec) * 1000),
+      );
+      const targetRate = effectiveRateRef.current;
+      if (video.preservesPitch !== true) {
+        applyPreservesPitch(video, true);
+      }
+      if (Math.abs(video.playbackRate - targetRate) > 1e-4) {
+        video.playbackRate = targetRate;
+      }
+      if (seekingResumeRef.current) {
+        seekingResumeRef.current = false;
+        void video.play()?.catch(() => {});
+      }
+    };
+
+    // 若浏览器/测试环境未进入异步 seeking 状态，120ms 即可收尾；
+    // 若 AVPlayer 仍在长 GOP 解码中（video.seeking === true），则等待原生 seeked 事件（最长 2000ms 兜底）。
+    const quickTimer = window.setTimeout(() => {
+      if (!video.seeking) {
+        finishSeek();
+      }
+    }, 120);
+    const hardTimer = window.setTimeout(finishSeek, 2000);
+    video.addEventListener("seeked", finishSeek, { once: true });
+    seekCleanupRef.current = () => {
+      video.removeEventListener("seeked", finishSeek);
+      window.clearTimeout(quickTimer);
+      window.clearTimeout(hardTimer);
+    };
+
+    video.currentTime = targetSec;
+  };
+
+  useEffect(
+    () => () => {
+      if (seekCleanupRef.current) {
+        seekCleanupRef.current();
+        seekCleanupRef.current = null;
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!ref.current || !seekRequest) return;
-    ref.current.currentTime = seekRequest.ms / 1000;
+    performSeek(seekRequest.ms);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seekRequest]);
 
   useEffect(() => {
-    // 智能倍速是在用户选的倍速之上叠加的倍率，所以这里生效的是两者之积。
     const video = ref.current;
-    if (!video || gestureRef.current?.longPressActive) return;
-    // 媒体资源加载会把 playbackRate 还原为 defaultPlaybackRate；两者一起更新，
-    // 切到目标倍速相同的新视频时也不会悄悄掉回 1x。
-    video.defaultPlaybackRate = effectiveRate;
-    if (video.playbackRate !== effectiveRate) video.playbackRate = effectiveRate;
-  }, [effectiveRate, src]);
+    if (!video) return;
+    // 仅在用户基础倍速或视频源变化时更新 defaultPlaybackRate，避免运行期进出标记段时双重触发 WebKit ratechange。
+    if (Math.abs(video.defaultPlaybackRate - rate) > 1e-4) {
+      video.defaultPlaybackRate = rate;
+    }
+  }, [rate, src]);
 
   useEffect(() => {
-    if (!ref.current) return;
-    ref.current.volume = volume;
-    ref.current.muted = muted || volume === 0;
-  }, [muted, volume]);
+    // 智能倍速与三级注意力段倍速统一设置到 playbackRate，保持 preservesPitch 开启，消除 AVPlayer 重复重建音轨卡顿。
+    // 在完整课程连续播放期间，对跨级变速（如 1.8x -> 1.0x）执行单步 <=0.35x 缓冲过渡，防止 AudioTimePitchAlgorithm 一次性大跨度重排停顿。
+    const video = ref.current;
+    if (!video || gestureRef.current?.longPressActive || seekingResumeRef.current) return;
+    if (video.preservesPitch !== true) {
+      applyPreservesPitch(video, true);
+    }
+    const useSmoothStep = playing && sortedSegments.length >= 15;
+    if (!useSmoothStep) {
+      if (Math.abs(video.playbackRate - effectiveRate) > 1e-4) {
+        video.playbackRate = effectiveRate;
+      }
+      return;
+    }
+    let timerId: number | undefined;
+    const applyNextStep = () => {
+      const current = video.playbackRate;
+      if (Math.abs(current - effectiveRate) <= 1e-4) return;
+      const nextRate = smoothPlaybackRateStep(current, effectiveRate);
+      if (Math.abs(current - nextRate) > 1e-4) {
+        video.playbackRate = nextRate;
+      }
+      if (Math.abs(nextRate - effectiveRate) > 1e-4) {
+        timerId = window.setTimeout(applyNextStep, 220);
+      }
+    };
+    applyNextStep();
+    return () => {
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [effectiveRate, src, applePlaybackEngine, playing, sortedSegments.length]);
+
+  useEffect(() => {
+    syncSmoothVolume(usePlayer.getState().currentMs, activeMarkRef.current, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [muted, volume, marks.length]);
 
   const isIosImmersive = immersive && isIOS();
 
@@ -306,6 +669,20 @@ export function VideoPlayer({
   }, [fullscreen]);
 
   const toggleFullscreen = () => void setVideoFullscreen(!fullscreen);
+
+  /** 片尾「重播」：从头开始，并清掉本集的续播位置，避免下次又从末尾续起。 */
+  function replayFromStart() {
+    setEnded(false);
+    const video = ref.current;
+    if (!video) return;
+    maxForwardMsRef.current = 0;
+    lastExitedMarkRef.current = null;
+    activeMarkRef.current = null;
+    video.currentTime = 0;
+    lastSavedRef.current = 0;
+    localStorage.removeItem(posKey(videoId));
+    void video.play();
+  }
 
   // 沉浸式（手机）控制栏：默认显示，播放 3 秒后自动隐藏；点视频切换显隐；暂停时常显。
   function clearHideTimer() {
@@ -525,26 +902,51 @@ export function VideoPlayer({
     }, 240);
     tapRef.current = { t: now, timer };
   }
-  function revealDesktopControls() {
+  function revealDesktopControls(event?: React.MouseEvent<HTMLElement>) {
     if (immersive) return;
-    clearDesktopHideTimer();
+    if (event) {
+      const prev = lastMousePosRef.current;
+      // 控制栏隐藏瞬间 pointer-events:none 会触发一次坐标未变的合成 hit-test mousemove，
+      // 忽略同坐标事件以防隐藏后立刻被自己唤醒闪烁；真实移动 ≥1px 立即唤醒。
+      if (
+        !desktopControlsVisible &&
+        prev &&
+        (prev.x !== 0 || prev.y !== 0) &&
+        prev.x === event.clientX &&
+        prev.y === event.clientY
+      ) {
+        return;
+      }
+      lastMousePosRef.current = { x: event.clientX, y: event.clientY };
+    }
     setDesktopControlsVisible(true);
+    scheduleDesktopHideControls();
   }
+  // 底部控制条：常态模式稳定可见；全屏播放时无论鼠标停在画面还是控制栏，静置 3 秒后统一隐藏消失；暂停时常显。
   function scheduleDesktopHideControls() {
-    if (immersive) return;
+    if (immersive || !fullscreen) return;
     clearDesktopHideTimer();
     desktopHideTimer.current = window.setTimeout(() => {
-      if (!controlsRef.current?.contains(document.activeElement)) {
-        setDesktopControlsVisible(false);
+      if (ref.current?.paused) return;
+      if (
+        controlsRef.current &&
+        document.activeElement instanceof HTMLElement &&
+        controlsRef.current.contains(document.activeElement)
+      ) {
+        document.activeElement.blur();
       }
-    }, 80);
+      setDesktopControlsVisible(false);
+    }, 3000);
   }
 
   function revealControlsForKeyboard() {
     clearHideTimer();
-    clearDesktopHideTimer();
-    if (immersive) setControlsVisible(true);
-    else setDesktopControlsVisible(true);
+    if (immersive) {
+      setControlsVisible(true);
+      return;
+    }
+    setDesktopControlsVisible(true);
+    scheduleDesktopHideControls();
   }
 
   function handleControlsBlur(event: React.FocusEvent<HTMLDivElement>) {
@@ -554,19 +956,37 @@ export function VideoPlayer({
   }
 
   useEffect(() => {
+    if (immersive) return;
+    if (!fullscreen) {
+      clearDesktopHideTimer();
+      setDesktopControlsVisible(true);
+      return;
+    }
+    setDesktopControlsVisible(true);
+    if (playing || (ref.current && !ref.current.paused)) {
+      scheduleDesktopHideControls();
+    } else {
+      clearDesktopHideTimer();
+    }
+    return clearDesktopHideTimer;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fullscreen, playing, immersive]);
+
+  useEffect(() => {
     if (!immersive) {
-      setDesktopControlsVisible(false);
+      setDesktopControlsVisible(true);
       clearHideTimer();
       clearDesktopHideTimer();
       return;
     }
-    // 沉浸式：进入时先显示一下让用户知道有控制栏，2.5s 后自动收起（无论是否在播放）。
+    // 沉浸式：进入时先显示一下让用户知道有控制栏，播放中 2.5s 后自动收起（暂停时常显）。
     setControlsVisible(true);
     clearHideTimer();
-    hideControlsTimer.current = window.setTimeout(
-      () => setControlsVisible(false),
-      2500,
-    );
+    hideControlsTimer.current = window.setTimeout(() => {
+      if (ref.current && !ref.current.paused) {
+        setControlsVisible(false);
+      }
+    }, 2500);
     return clearHideTimer;
      
   }, [immersive]);
@@ -586,27 +1006,33 @@ export function VideoPlayer({
     const video = ref.current;
     if (!video) return;
     const segs = segmentsRef.current;
+    let nextSec = video.currentTime;
     if (segs.length === 0) {
-      video.currentTime =
+      nextSec =
         dir < 0
           ? Math.max(0, video.currentTime - 10)
           : video.currentTime + 10;
-      return;
-    }
-    const nowMs = video.currentTime * 1000;
-    if (dir > 0) {
-      const next = segs.find((s) => s.start_ms > nowMs);
-      video.currentTime = next
-        ? next.start_ms / 1000
-        : video.duration || video.currentTime;
     } else {
-      let targetMs = 0;
-      for (const s of segs) {
-        if (s.start_ms < nowMs) targetMs = s.start_ms;
-        else break;
+      const nowMs = video.currentTime * 1000;
+      if (dir > 0) {
+        const next = segs.find((s) => s.start_ms > nowMs);
+        nextSec = next
+          ? next.start_ms / 1000
+          : video.duration || video.currentTime;
+      } else {
+        let targetMs = 0;
+        for (const s of segs) {
+          if (s.start_ms < nowMs) targetMs = s.start_ms;
+          else break;
+        }
+        nextSec = Math.max(0, targetMs / 1000);
       }
-      video.currentTime = Math.max(0, targetMs / 1000);
     }
+    const nextMs = Math.floor(nextSec * 1000);
+    maxForwardMsRef.current = nextMs;
+    lastExitedMarkRef.current = null;
+    activeMarkRef.current = markAt(marks, nextMs);
+    video.currentTime = nextSec;
   };
 
   // 键盘快捷键：动作 → 按键的映射在设置里可改（见 stores/shortcuts）。空格在未被
@@ -635,10 +1061,15 @@ export function VideoPlayer({
         if (video && scan.prevPitch != null) video.preservesPitch = scan.prevPitch;
         setGestureHint(null);
       } else if (commitTap && video) {
-        video.currentTime =
+        const nextSec =
           scan.action === "seekBack"
             ? Math.max(0, video.currentTime - 5)
             : video.currentTime + 5;
+        const nextMs = Math.floor(nextSec * 1000);
+        maxForwardMsRef.current = nextMs;
+        lastExitedMarkRef.current = null;
+        activeMarkRef.current = markAt(marks, nextMs);
+        video.currentTime = nextSec;
       }
     };
 
@@ -743,15 +1174,19 @@ export function VideoPlayer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fullscreen]);
 
-  const playbackControlsVisible = immersive ? controlsVisible : desktopControlsVisible;
+  const playbackControlsVisible =
+    !playing || (immersive ? controlsVisible : fullscreen ? desktopControlsVisible : true);
 
   return (
     <div
       data-video-fullscreen={fullscreen ? "" : undefined}
+      onMouseMove={!immersive && fullscreen ? revealDesktopControls : undefined}
       className={`flex flex-col ${
         fullscreen
-          ? "fixed inset-0 z-50 bg-black"
-          : "relative h-full min-h-0 bg-transparent"
+          ? `fixed inset-0 z-50 bg-black ${!playbackControlsVisible ? "cursor-none" : ""}`
+          : immersive
+            ? "relative h-full min-h-0 bg-transparent"
+            : "relative min-h-0 flex-none bg-transparent"
       }`}
     >
       <div
@@ -760,11 +1195,21 @@ export function VideoPlayer({
         tabIndex={0}
         onFocus={revealControlsForKeyboard}
         onClick={immersive && !isIosImmersive ? handleStageTap : undefined}
-        onMouseEnter={!immersive ? revealDesktopControls : undefined}
+        onMouseMove={!immersive ? revealDesktopControls : undefined}
         onMouseLeave={!immersive ? scheduleDesktopHideControls : undefined}
-        className={`relative flex min-h-0 w-full min-w-0 flex-1 items-center justify-center overflow-hidden ${
+        style={
+          !fullscreen && !immersive
+            ? {
+                aspectRatio: String(aspect),
+                maxHeight: "min(56dvh, 520px)",
+              }
+            : undefined
+        }
+        className={`relative flex w-full min-w-0 items-center justify-center overflow-hidden ${
+          fullscreen || immersive ? "min-h-0 flex-1" : "flex-none"
+        } ${
           fullscreen ? "bg-black" : "bg-[var(--surface-stage)]"
-        }`}
+        } ${fullscreen && !playbackControlsVisible ? "cursor-none" : ""}`}
       >
         <div
           className="relative overflow-hidden"
@@ -795,18 +1240,38 @@ export function VideoPlayer({
               filter: brightness < 1 ? `brightness(${brightness})` : undefined,
             }}
             onTimeUpdate={(event) => {
-              // 跳停顿：落在无声区间里就直接跃过去，跳完这一轮不再按旧位置记进度。
-              if (silenceSkip.handleTimeUpdate(event.currentTarget)) return;
-              const t = event.currentTarget.currentTime;
-              // 长按快进时播放器的 playbackRate 由手势直接改，这时别去抢。
-              if (!keyScanRef.current?.engaged && !gestureRef.current?.longPressActive) {
-                smartRate.update(t * 1000, rate);
+              const video = event.currentTarget;
+              if (video.seeking || seekingResumeRef.current) return;
+              // 宏观注意力分区（或无用段加速）生效时通过连续倍速平滑推进，不在长 GOP 视频上做硬 currentTime 跳秒，防止解码停顿。
+              const hasMacroZones = applePlaybackEngine && sortedSegments.length >= 15 && marks.length > 0;
+              if (!fillerPlaying && !hasMacroZones && silenceSkip.handleTimeUpdate(video)) return;
+              const t = video.currentTime;
+              const rawMs = Math.floor(t * 1000);
+              const isRewinding =
+                Boolean(keyScanRef.current?.engaged && keyScanRef.current.action === "seekBack");
+              const prevMax = maxForwardMsRef.current;
+              // 防抖：AVPlayer 在切换倍速或跨关键帧同步音画时，currentTime 偶发回跳 0.5~2.5s；
+              // 正常向前播放期间钳住微小回跳，防止刚播完的 1~2 秒句子回滚重播或反复进出标记区间。
+              const stableMs =
+                !isRewinding && prevMax > rawMs && prevMax - rawMs <= 2500
+                  ? prevMax
+                  : rawMs;
+              if (stableMs > prevMax || isRewinding || prevMax - rawMs > 2500) {
+                maxForwardMsRef.current = stableMs;
               }
-              setCurrentMs(Math.floor(t * 1000));
+              // 长按快进或处于重点/无用段时，playbackRate 由对应高优先级策略接管，避免 smartRate 抢占与重复弹窗。
+              if (
+                !activeMarkRef.current &&
+                !keyScanRef.current?.engaged &&
+                !gestureRef.current?.longPressActive
+              ) {
+                smartRate.update(stableMs, rate);
+              }
+              setCurrentMs(stableMs);
               // 每 5 秒（或回退时）记录一次进度，避免频繁写 localStorage。
               if (Math.abs(t - lastSavedRef.current) >= 5) {
                 lastSavedRef.current = t;
-                const dur = event.currentTarget.duration;
+                const dur = video.duration;
                 if (dur && t > dur - RESUME_TAIL_GUARD) {
                   // 看到尾部：记成整段时长（= 已看完）。以前是删掉记录，于是「已看完」
                   // 角标和仪表盘完成度反而永远不出现——看完一讲把它算成没看。
@@ -822,6 +1287,7 @@ export function VideoPlayer({
               // 记录视频固有比例，去黑边的 stageBox 要靠它做等比缩放。
               markMetadata(video.videoWidth, video.videoHeight);
               // 某些 WebKit 版本在资源加载后才重置速率；metadata 到达时再兜底应用一次。
+              applyPreservesPitch(video, true);
               video.defaultPlaybackRate = effectiveRate;
               video.playbackRate = effectiveRate;
               setDurationMs(Math.floor(video.duration * 1000));
@@ -833,7 +1299,11 @@ export function VideoPlayer({
               // 直接跳到该处、消费掉，压过断点续播。
               const pending = usePlayer.getState().pendingSeek;
               if (pending && pending.videoId === videoId) {
-                video.currentTime = Math.max(0, pending.ms / 1000);
+                const seekSec = Math.max(0, pending.ms / 1000);
+                const resumeMs = Math.floor(seekSec * 1000);
+                maxForwardMsRef.current = resumeMs;
+                video.currentTime = seekSec;
+                setCurrentMs(resumeMs);
                 usePlayer.getState().clearPendingSeek();
               } else {
                 // 断点续播：恢复上次离开的位置。
@@ -844,8 +1314,11 @@ export function VideoPlayer({
                   video.duration &&
                   saved < video.duration - RESUME_TAIL_GUARD
                 ) {
+                  const resumeMs = Math.floor(saved * 1000);
+                  maxForwardMsRef.current = resumeMs;
                   video.currentTime = saved;
                   lastSavedRef.current = saved;
+                  setCurrentMs(resumeMs);
                 }
               }
             }}
@@ -853,12 +1326,17 @@ export function VideoPlayer({
             onCanPlay={markPlayable}
             onPlay={() => {
               setPlaying(true);
+              setEnded(false);
               scheduleHideControls();
+              scheduleDesktopHideControls();
             }}
             onPause={(event) => {
+              if (seekingResumeRef.current) return;
               setPlaying(false);
               setControlsVisible(true);
+              setDesktopControlsVisible(true);
               clearHideTimer();
+              clearDesktopHideTimer();
               const t = event.currentTarget.currentTime;
               const dur = event.currentTarget.duration;
               if (t > 2) {
@@ -871,10 +1349,68 @@ export function VideoPlayer({
               syncPlaybackProgress(videoId);
             }}
             onVolumeChange={(event) => {
-              setVolume(event.currentTarget.volume);
+              const currentVol = event.currentTarget.volume;
+              const applied = appliedEffectiveVolumeRef.current;
+              if (applied === null || Math.abs(currentVol - applied) > 1e-3) {
+                setVolume(currentVol);
+              }
               setMuted(event.currentTarget.muted);
             }}
+            onEnded={() => {
+              setPlaying(false);
+              setEnded(true);
+              setControlsVisible(true);
+              setDesktopControlsVisible(true);
+            }}
           />
+          {ended && (
+            <div
+              role="group"
+              aria-label={t("videoPlayer.finishedTitle")}
+              className="absolute inset-0 z-20 flex items-center justify-center bg-black/55 p-4"
+            >
+              <div className="w-full max-w-sm rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-panel)] p-4 text-center shadow-[var(--shadow-pop)]">
+                <h2 className="text-sm font-semibold text-[var(--text-strong)]">
+                  {t("videoPlayer.finishedTitle")}
+                </h2>
+                <p className="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">
+                  {t("videoPlayer.finishedHint")}
+                </p>
+                <div className="mt-3 flex flex-wrap justify-center gap-2">
+                  <Button size="sm" variant="primary" onClick={replayFromStart}>
+                    {t("videoPlayer.replay")}
+                  </Button>
+                  {onNextEpisode && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setEnded(false);
+                        onNextEpisode();
+                      }}
+                    >
+                      {t("videoPlayer.nextEpisode")}
+                    </Button>
+                  )}
+                  {onOpenPractice && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setEnded(false);
+                        onOpenPractice();
+                      }}
+                    >
+                      {t("videoPlayer.openPractice")}
+                    </Button>
+                  )}
+                  <Button size="sm" variant="ghost" onClick={() => setEnded(false)}>
+                    {t("videoPlayer.finishedDismiss")}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
           {danmakuOn && danmaku.length > 0 && (
             <DanmakuOverlay entries={danmaku} videoRef={ref} />
           )}
@@ -889,7 +1425,21 @@ export function VideoPlayer({
               style={{ touchAction: "none" }}
             />
           )}
-          {smartRate.notice && (
+          {activeMark && (activeMark.kind === "key" || activeMark.kind === "filler") && (
+            <div
+              aria-live="polite"
+              className={`pointer-events-none absolute right-3 top-3 z-20 rounded-full px-2.5 py-0.5 text-[11px] font-medium will-change-[opacity] ${
+                activeMark.kind === "key"
+                  ? "bg-[var(--highlight-key-bg)] text-[var(--highlight-key-text)] ring-1 ring-[var(--highlight-key-marker)]/45"
+                  : "bg-[var(--surface-stage-overlay)] text-white/90 ring-1 ring-white/15"
+              }`}
+            >
+              {activeMark.kind === "key"
+                ? `${t("transcript.keyTag")}${activeMark.label ? ` · ${activeMark.label}` : ""} · ${Number(effectiveRate.toFixed(2))}×`
+                : `当前无用段 ${Number(effectiveRate.toFixed(2))}×`}
+            </div>
+          )}
+          {!activeMark && smartRate.notice && (
             <div
               aria-live="polite"
               className="pointer-events-none absolute right-4 top-6 z-20 rounded-full bg-[var(--surface-stage-overlay)] px-3 py-1 text-xs font-medium text-white"
@@ -932,10 +1482,7 @@ export function VideoPlayer({
             </div>
           )}
         </div>
-        {/* 字幕定位相对「舞台」区域（含黑边），因此可拖到整个舞台内任意处，不限于视频画面框。
-            控制栏悬浮遮住舞台底部 controlsHeight 像素：字幕**常年**避开该占位区，
-            而不是等控制栏可见才躲——否则每次唤出控制栏都先盖住字幕、等过渡完才让开，
-            字幕还会随控制栏出没上下跳。 */}
+        {/* 字幕定位相对「舞台」区域（含黑边），因此可拖到整个舞台内任意处（含画面最底部），松手后不再被强制弹回。 */}
         {/* 只按 captionsOn 挂载（不按 caption），换句时不卸载重挂——避免重挂时先以 0 高度
             算出最小字号、量到真实高度后再瞬间变大的跳变。空文本时组件内部返回 null。 */}
         {captionsOn && (
@@ -944,105 +1491,113 @@ export function VideoPlayer({
             translation={captionTranslation}
             mode={captionMode}
             containerRef={regionRef}
-            bottomInset={controlsHeight}
           />
         )}
       </div>
       <div
         ref={controlsRef}
-        className="absolute inset-x-0 bottom-0 z-10 border-t border-[var(--border-faint)] bg-[var(--surface-panel)]/92 backdrop-blur"
-        onMouseEnter={!immersive ? revealDesktopControls : undefined}
-        onMouseLeave={!immersive ? scheduleDesktopHideControls : undefined}
+        className={`ca-player-hud-wrap transition-[opacity,transform] duration-200 ${
+          fullscreen || immersive
+            ? "absolute inset-x-0 bottom-0 z-10"
+            : "relative z-10 bg-[var(--surface-stage)]"
+        } ${
+          playbackControlsVisible
+            ? "translate-y-0 opacity-100"
+            : "pointer-events-none translate-y-1.5 opacity-0"
+        }`}
+        onMouseMove={!immersive ? revealDesktopControls : undefined}
+        onMouseDown={!immersive ? () => revealDesktopControls() : undefined}
         onPointerDown={immersive ? () => revealControls() : undefined}
       >
-        {/* 按钮行：桌面悬停浮现；沉浸式随点按显隐。进度条已拆出去常驻。 */}
-        <div
-          aria-label={t("videoPlayer.controls")}
-          aria-hidden={!playbackControlsVisible}
-          inert={playbackControlsVisible ? undefined : true}
-          onFocusCapture={revealControlsForKeyboard}
-          onBlurCapture={handleControlsBlur}
-          onClick={immersive ? (e) => e.stopPropagation() : undefined}
-          className={`transition-opacity duration-200 ${
-            playbackControlsVisible ? "opacity-100" : "pointer-events-none opacity-0"
-          }`}
-        >
-          <Controls
-            playing={playing}
-            rate={rate}
-            effectiveRate={effectiveRate}
-            volume={volume}
-            muted={muted}
-            captionsOn={captionsOn}
-            smartRate={smartRate.enabled}
-            smartRateAvailable={smartRate.available}
-            skipSilence={silenceSkip.enabled}
-            skipSilenceAvailable={silenceSkip.available}
-            skipSilenceLoading={silenceSkip.loading}
-            skipRanges={silenceSkip.ranges}
-            cropOn={cropOn}
-            cropInsets={cropInsets}
-            fullscreen={fullscreen}
-            danmakuAvailable={danmaku.length > 0}
-            danmakuOn={danmakuOn}
-            captionMode={captionMode}
-            translationAvailable={translationByIdx.size > 0}
-            onCycleCaptionMode={cycleCaptionMode}
-            onToggleCrop={toggleCrop}
-            onToggleCaptions={() => setCaptionsOn((on) => !on)}
-            onToggleDanmaku={() => {
-              const next = !danmakuOn;
-              setDanmakuOn(next);
-              persistDanmakuEnabled(next);
-            }}
-            onToggleSmartRate={smartRate.toggle}
-            onToggleSkipSilence={silenceSkip.toggle}
-            onPreviewSkip={(ms) => {
-              // 试跳要「看得到跳」：暂停着不会触发跳过判定，所以顺手接着播。
-              const video = ref.current;
-              if (!video) return;
-              video.currentTime = ms / 1000;
-              if (video.paused) void video.play();
-            }}
-            onPlayPause={() => {
-              const video = ref.current;
-              if (!video) return;
-              if (video.paused) {
-                void video.play();
-              } else {
-                video.pause();
-              }
-            }}
-            onRate={(nextRate) => {
-              setRate(nextRate);
-              persistPlaybackRate(nextRate);
-            }}
-            onVolume={(value) => {
-              setVolume(value);
-              setMuted(value === 0);
-            }}
-            onMuteToggle={() => setMuted((value) => !value)}
-            onFullscreenToggle={toggleFullscreen}
-          />
-        </div>
-        {/* 进度条：桌面常驻视频底边；沉浸式随控制栏显隐。 */}
-        <div
-          className={
-            immersive
-              ? `transition-opacity duration-200 ${
-                  controlsVisible ? "opacity-100" : "pointer-events-none opacity-0"
-                }`
-              : undefined
-          }
-        >
-          <ProgressBar
-            videoId={videoId}
-            skipRanges={silenceSkip.ranges}
-            danmaku={danmakuOn ? danmaku : undefined}
-            onSeek={(ms) => {
-              if (ref.current) ref.current.currentTime = ms / 1000;
-            }}
-          />
+        <div className="ca-player-hud" data-fullscreen={fullscreen ? "true" : undefined}>
+          {/* 顶部时间轴进度条（Apple TV+ / QuickTime / IINA 布局）：远离窗口底边拖拽热区，悬停章节气泡向上浮出。 */}
+          <div
+            className={`transition-opacity duration-200 ${
+              playbackControlsVisible ? "opacity-100" : "pointer-events-none opacity-0"
+            }`}
+          >
+            <ProgressBar
+              videoId={videoId}
+              skipRanges={silenceSkip.ranges}
+              danmaku={danmakuOn ? danmaku : undefined}
+              keyMarks={overviewKeyMarks}
+              onSeek={(ms) => {
+                performSeek(ms);
+              }}
+            />
+          </div>
+          {/* 按钮行：桌面跟鼠标显隐；沉浸式随点按显隐。 */}
+          <div
+            aria-label={t("videoPlayer.controls")}
+            aria-hidden={!playbackControlsVisible}
+            inert={playbackControlsVisible ? undefined : true}
+            onFocusCapture={revealControlsForKeyboard}
+            onBlurCapture={handleControlsBlur}
+            onClick={immersive ? (e) => e.stopPropagation() : undefined}
+            className={`transition-opacity duration-200 ${
+              playbackControlsVisible ? "opacity-100" : "pointer-events-none opacity-0"
+            }`}
+          >
+            <Controls
+              playing={playing}
+              rate={rate}
+              effectiveRate={effectiveRate}
+              volume={volume}
+              muted={muted}
+              captionsOn={captionsOn}
+              smartRate={smartRate.enabled}
+              smartRateAvailable={smartRate.available}
+              skipSilence={silenceSkip.enabled}
+              skipSilenceAvailable={silenceSkip.available}
+              skipSilenceLoading={silenceSkip.loading}
+              skipRanges={silenceSkip.ranges}
+              cropOn={cropOn}
+              cropInsets={cropInsets}
+              fullscreen={fullscreen}
+              danmakuAvailable={danmaku.length > 0}
+              danmakuOn={danmakuOn}
+              captionMode={captionMode}
+              translationAvailable={translationByIdx.size > 0}
+              fillerPlaying={fillerPlaying}
+              keyPlaying={keyPlaying}
+              onCycleCaptionMode={cycleCaptionMode}
+              onToggleCrop={toggleCrop}
+              onToggleCaptions={() => setCaptionsOn((on) => !on)}
+              onToggleDanmaku={() => {
+                const next = !danmakuOn;
+                setDanmakuOn(next);
+                persistDanmakuEnabled(next);
+              }}
+              onToggleSmartRate={smartRate.toggle}
+              onToggleSkipSilence={silenceSkip.toggle}
+              onPreviewSkip={(ms) => {
+                // 试跳要「看得到跳」：暂停着不会触发跳过判定，所以顺手接着播。
+                const video = ref.current;
+                if (!video) return;
+                video.currentTime = ms / 1000;
+                if (video.paused) void video.play();
+              }}
+              onPlayPause={() => {
+                const video = ref.current;
+                if (!video) return;
+                if (video.paused) {
+                  void video.play();
+                } else {
+                  video.pause();
+                }
+              }}
+              onRate={(nextRate) => {
+                setRate(nextRate);
+                persistPlaybackRate(nextRate);
+              }}
+              onVolume={(value) => {
+                setVolume(value);
+                setMuted(value === 0);
+              }}
+              onMuteToggle={() => setMuted((value) => !value)}
+              onFullscreenToggle={toggleFullscreen}
+            />
+          </div>
         </div>
       </div>
     </div>

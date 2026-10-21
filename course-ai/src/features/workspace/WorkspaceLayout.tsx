@@ -11,7 +11,7 @@ import { useTranslation } from "react-i18next";
 import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { readVideoResumeState, writeVideoResumeState } from "@/lib/resumeState";
 
-const PANEL_WIDTH_STORAGE_KEY = "course-ai-study-panel-width";
+const PANEL_WIDTH_STORAGE_KEY = "quick-learning-study-panel-width";
 const STUDY_PANEL_MAX = 720;
 // 学习面板最小宽度：保证核心资料页签和正文都可正常阅读。
 const STUDY_PANEL_MIN = 384;

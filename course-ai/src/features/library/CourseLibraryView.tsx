@@ -8,7 +8,6 @@ import {
   Film,
   FolderPlus,
   LayoutGrid,
-  Lightbulb,
   List,
   Loader2,
   MoreHorizontal,
@@ -17,13 +16,13 @@ import {
   Shrink,
   X,
 } from "lucide-react";
+import { IconKnowledgeConstellation } from "@/ui/icons/QuickLearningIcons";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 import { useCreateCourse } from "@/features/library/CourseList";
 import { ImportVideoButton } from "@/features/library/ImportVideoDialog";
 import { SortableVideoItem, SortableVideos } from "@/features/library/SortableVideos";
 import { VideoCover } from "@/features/library/VideoCover";
-import { Badge, type BadgeTone } from "@/ui/badge";
 import { EmptyState } from "@/ui/empty-state";
 import { ErrorNote } from "@/ui/ErrorNote";
 import { IconButton } from "@/ui/icon-button";
@@ -32,32 +31,21 @@ import { Skeleton } from "@/ui/skeleton";
 import { Menu, MenuItem } from "@/ui/menu";
 import { ipc } from "@/lib/ipc";
 import { stageMessage } from "@/lib/pipelineProgress";
-import { canRecorrect } from "@/lib/videoActions";
+import { canPreprocess, canRecorrect, preprocessingActionKey, preprocessingStatusKey, preprocessingSummary } from "@/lib/videoActions";
+import { PreprocessingDetails } from "./PreprocessingDetails";
 import type { Video, VideoListItem } from "@/lib/types";
 import { formatMs } from "@/lib/time";
-import { displayTitle } from "@/lib/videoTitle";
+import { displayTitle, splitLeadingEpisodeNumber } from "@/lib/videoTitle";
 import { WATCHED_RATIO, readLastVideoId, readPlaybackProgress } from "@/lib/playback";
 import { useJobs } from "@/stores/jobs";
 import type { ProcessingQueue } from "./useProcessingQueue";
 import type { Recorrection } from "./useRecorrection";
-import { LibraryOverview } from "./LibraryOverview";
+import { LibraryOverview, courseAlbumTone } from "./LibraryOverview";
 
-const statusLabelKey = {
-  pending: "home.statusPending",
-  processing: "home.statusProcessing",
-  done: "home.statusDone",
-  failed: "home.statusFailed",
-} as const;
+const libraryScrollPositions = new Map<string, number>();
 
-const statusTone: Record<Video["processed_status"], BadgeTone> = {
-  pending: "neutral",
-  processing: "processing",
-  done: "success",
-  failed: "danger",
-};
-
-const VIEW_STORAGE_KEY = "course-ai-home-view";
-const GRID_DENSITY_KEY = "course-ai-grid-density";
+const VIEW_STORAGE_KEY = "quick-learning-home-view";
+const GRID_DENSITY_KEY = "quick-learning-grid-density";
 
 type GridDensity = "cozy" | "compact";
 
@@ -107,7 +95,13 @@ export function CourseLibraryView({
   onVideoDeleted,
   onSelectCourse,
   onResume,
+  onOpenQueue,
+  onPreprocessCourse,
+  onOpenDashboard,
   onTransientCloseChange,
+  importRequest,
+  onImportToCourse,
+  onImportRequestHandled,
 }: {
   courseId: string | null;
   videoQuery: string;
@@ -121,13 +115,20 @@ export function CourseLibraryView({
   onVideoDeleted: (videoId: string) => void;
   onSelectCourse: (courseId: string) => void;
   onResume: (courseId: string, videoId: string, positionSec: number) => void;
+  onOpenQueue: () => void;
+  onPreprocessCourse: (courseId: string) => void;
+  onOpenDashboard?: () => void;
   onTransientCloseChange?: (close: (() => HTMLElement | null) | null) => void;
+  /** 全局导入选中目标课程后的展开请求；token 递增即打开导入菜单。 */
+  importRequest?: { courseId: string; token: number } | null;
+  onImportToCourse?: (courseId: string) => void;
+  onImportRequestHandled?: () => void;
 }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const selectedCourseId = courseId;
   const setVideoQuery = onVideoQueryChange;
-  const { startProcessing, activeJobFor, pipelineProgressFor } = queue;
+  const { startProcessing, startProcessingMany } = queue;
   const { recorrect, recorrectTarget, recorrectError, requestRecorrection } = recorrection;
   const jobsByVideo = useJobs((s) => s.byVideo);
   const {
@@ -139,6 +140,7 @@ export function CourseLibraryView({
   } = useQuery(queries.videos(selectedCourseId));
   const { data: courses = [] } = useQuery(queries.courses());
   const selectedCourse = courses.find((course) => course.id === selectedCourseId);
+  const [preprocessDetails, setPreprocessDetails] = useState<string | null>(null);
   const [view, setView] = useState<LibraryView>(readInitialView);
   // 网格卡片密度（舒适/紧凑）：只影响网格列宽，切到列表视图无意义但保留记忆。
   const [gridDensity, setGridDensity] = useState<GridDensity>(readGridDensity);
@@ -183,6 +185,14 @@ export function CourseLibraryView({
   }, [librarySearchVisible]);
 
   const normalizedQuery = videoQuery.trim().toLowerCase();
+  const libraryScrollRef = useRef<HTMLDivElement>(null);
+  const scrollKey = `${selectedCourseId ?? ""}:${view}:${normalizedQuery}`;
+  useEffect(() => {
+    const node = libraryScrollRef.current;
+    if (!node) return;
+    node.scrollTop = libraryScrollPositions.get(scrollKey) ?? 0;
+    return () => { libraryScrollPositions.set(scrollKey, node.scrollTop); };
+  }, [scrollKey, videosPending]);
   // 过滤只影响展示；排序、菜单上移/下移等按全量 videos 计算。
   const visibleVideos = normalizedQuery
     ? videos.filter((video) =>
@@ -308,7 +318,7 @@ export function CourseLibraryView({
     );
   }
 
-  // 菜单要按「有没有文稿」在「重新纠错」和「开始处理」之间选，所以收的是列表条目而不是裸 Video。
+  // 预处理始终可达；已有文稿时另提供独立的重新纠错操作。
   function videoMenu(video: VideoListItem) {
     if (openMenuVideoId !== video.id) return null;
     const index = videos.findIndex((item) => item.id === video.id);
@@ -349,25 +359,18 @@ export function CourseLibraryView({
             {t("home.moveDown")}
           </MenuItem>
         )}
-        <MenuItem
-          className="ca-touch-44"
-          disabled={canRecorrect(video) && recorrect.isPending}
-          onClick={() => {
-            setOpenMenuVideoId(null);
-            if (canRecorrect(video)) {
-              if (recorrect.isPending) return;
-              void requestRecorrection(video);
-            } else {
-              startProcessing(video);
-            }
-          }}
-        >
-          {canRecorrect(video)
-            ? recorrect.isPending && recorrect.variables?.videoId === video.id
-              ? t("home.correcting")
-              : t("home.reCorrect")
-            : t("home.startProcessing")}
-        </MenuItem>
+        <MenuItem className="ca-touch-44" onClick={() => {
+          setOpenMenuVideoId(null);
+          handlePreprocess(video);
+        }}>{t(preprocessingActionKey(summaryFor(video)))}</MenuItem>
+        {canPreprocess(summaryFor(video)) && <MenuItem className="ca-touch-44" onClick={() => {
+          setOpenMenuVideoId(null);
+          setPreprocessDetails(video.id);
+        }}>{t("home.preprocessDetails")}</MenuItem>}
+        {canRecorrect(video) && <MenuItem className="ca-touch-44" disabled={recorrect.isPending} onClick={() => {
+          setOpenMenuVideoId(null);
+          void requestRecorrection(video);
+        }}>{recorrect.isPending && recorrect.variables?.videoId === video.id ? t("home.correcting") : t("home.reCorrect")}</MenuItem>}
         {/* 危险操作放最后并用分隔线隔开，避免夹在常规操作中间被误点。 */}
         <MenuItem
           tone="danger"
@@ -437,16 +440,44 @@ export function CourseLibraryView({
     );
   }
 
-  function statusBadge(video: Video) {
-    const status = video.processed_status;
-    return (
-      <Badge
-        data-testid="video-status-badge"
-        tone={statusTone[status]}
+  function summaryFor(video: VideoListItem) {
+    return preprocessingSummary(video, jobsByVideo[video.id], queue.queuedVideos.some((item) => item.id === video.id));
+  }
+
+  function handlePreprocess(video: VideoListItem) {
+    if (canPreprocess(summaryFor(video))) startProcessing(video);
+    else setPreprocessDetails(video.id);
+  }
+
+  function renderPreprocessAction(video: VideoListItem, inList = false) {
+    const summary = summaryFor(video);
+    if (summary.status === "done") {
+      return null;
+    }
+    const stage = summary.stage ? stageMessage({ stage: summary.stage, status: "pending", progress: 0 }, t) : "";
+    const label = t(preprocessingStatusKey(summary), { stage });
+    const isRunningOrQueued = summary.status === "running" || summary.status === "queued";
+    return <div className={inList ? "ca-row-preprocess" : "ca-card-preprocess"}>
+      <button
+        type="button"
+        className={summary.failed ? "ca-preprocess-status failed cursor-pointer hover:underline" : "ca-preprocess-status cursor-pointer hover:underline"}
+        title={`${label}（${t("home.preprocessViewProgress")}）`}
+        onClick={() => setPreprocessDetails(video.id)}
       >
-        {t(statusLabelKey[status])}
-      </Badge>
-    );
+        {label}
+      </button>
+      <div className="flex shrink-0 items-center gap-1.5">
+        {isRunningOrQueued && queue.pauseQueuedVideo && (
+          <Button variant="outline" size="sm" className="ca-touch-44" onClick={() => void queue.pauseQueuedVideo(video.id)}>
+            {t("home.preprocessPauseShort")}
+          </Button>
+        )}
+        <Button variant="outline" size="sm" className="ca-touch-44" onClick={() => handlePreprocess(video)}
+          aria-label={t("home.preprocessVideoAction", { action: t(preprocessingActionKey(summary)), title: displayTitle(video.title) })}>
+          {t(preprocessingActionKey(summary))}
+        </Button>
+      </div>
+    </div>;
   }
 
   function renderVideoGridCard(video: VideoListItem) {
@@ -478,8 +509,6 @@ export function CourseLibraryView({
                 <Play className="h-6 w-6 fill-current" />
               </span>
             </span>
-            {/* 「已处理」是常态，不再每张卡都挂徽标；只有待处理/处理中/失败才提示。 */}
-            {video.processed_status !== "done" && <span className="st">{statusBadge(video)}</span>}
             {/* 时长未知就不显示角标：假的「00:00」会让人以为视频是空的。 */}
             {durationMs != null && (
               <span className="dur">{formatMs(durationMs)}</span>
@@ -503,9 +532,10 @@ export function CourseLibraryView({
             <span className="ca-card-title">
               {displayTitle(video.title)}
             </span>
-            {renderVideoMetaLine(video, progress, durationMs)}
+            {renderVideoMetaLine(progress, durationMs)}
           </span>
         </button>
+        {renderPreprocessAction(video)}
         {videoOptionsButton(video)}
         {videoMenu(video)}
         {videoRenameBox(video)}
@@ -513,38 +543,13 @@ export function CourseLibraryView({
     );
   }
 
-  /** 卡片 body 的学习信息行：时长 · 进度 / ✓ 已看完 / 处理中实时进度 / 失败提示。
+  /** 卡片 body 的学习信息行：时长、观看进度或已看完。
    *  时长未知只显示状态部分，不编假时长。 */
   function renderVideoMetaLine(
-    video: VideoListItem,
     progress: ReturnType<typeof readPlaybackProgress>,
     durationMs: number | null,
   ) {
     const durationText = durationMs != null ? formatMs(durationMs) : null;
-    const jobs = jobsByVideo[video.id] ?? {};
-    const hasJobs = Object.keys(jobs).length > 0;
-    // 处理中：jobs 数据到了才接管 meta 行；没到退回静态「处理中」徽标，不显示空进度条。
-    if (video.processed_status === "processing" && hasJobs) {
-      const stage = activeJobFor(video.id);
-      return (
-        <span className="ca-card-meta">
-          <span className="ca-meta-progress" aria-hidden="true">
-            <i style={{ width: `${Math.round(pipelineProgressFor(video.id) * 100)}%` }} />
-          </span>
-          <span className="ca-meta-text accent truncate">
-            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-            {stageMessage(stage, t)}
-          </span>
-        </span>
-      );
-    }
-    if (video.processed_status === "failed") {
-      return (
-        <span className="ca-card-meta">
-          <span className="ca-meta-text err truncate">{t("home.processingFailedMeta")}</span>
-        </span>
-      );
-    }
     if (progress.ratio >= WATCHED_RATIO) {
       return (
         <span className="ca-card-meta">
@@ -572,16 +577,21 @@ export function CourseLibraryView({
     ) : null;
   }
 
-  function renderVideoListRow(video: VideoListItem) {
+  function renderVideoListRow(video: VideoListItem, index: number) {
     const progress = readPlaybackProgress(video.id);
+    const lastId = selectedCourseId ? readLastVideoId(selectedCourseId) : null;
+    const isResumable =
+      lastId === video.id && progress.ratio > 0 && progress.ratio < WATCHED_RATIO;
     const durationMs =
       video.duration_ms ??
       (progress.durationSec ? Math.round(progress.durationSec * 1000) : null);
     // 列表要保持列对齐，时长未知显示占位而不是假的 00:00。
     const durationText = durationMs ? formatMs(durationMs) : "--:--";
+    const { indexLabel, cleanTitle } = splitLeadingEpisodeNumber(video.title, index);
     return (
       <article
         key={video.id}
+        data-resumable={isResumable ? "true" : undefined}
         className="ca-row group relative"
       >
         <button
@@ -590,6 +600,9 @@ export function CourseLibraryView({
           onClick={() => openVideo(video.id)}
         >
           <span className="row-main">
+            <span className="row-idx" aria-hidden="true">
+              {isResumable ? "▶" : indexLabel}
+            </span>
             <span className="row-thumb">
               <VideoCover
                 videoId={video.id}
@@ -610,13 +623,14 @@ export function CourseLibraryView({
               )}
             </span>
             <span className="row-name">
-              <span className="t">{displayTitle(video.title)}</span>
+              <span className="t">{cleanTitle}</span>
               <span className="s">{durationText}</span>
             </span>
           </span>
-          {renderListProgressCell(video, progress)}
+          {renderListProgressCell(progress)}
           <span className="c-dur">{durationText}</span>
         </button>
+        {renderPreprocessAction(video, true)}
         {videoOptionsButton(video)}
         {videoMenu(video)}
         {videoRenameBox(video)}
@@ -624,25 +638,10 @@ export function CourseLibraryView({
     );
   }
 
-  /** 列表「进度」列：处理中/失败由文字承担（状态徽标不再单列），看完/已看/未看三态文字。 */
+  /** 列表观看进度：预处理状态放在独立一列。 */
   function renderListProgressCell(
-    video: VideoListItem,
     progress: ReturnType<typeof readPlaybackProgress>,
   ) {
-    const jobs = jobsByVideo[video.id] ?? {};
-    const hasJobs = Object.keys(jobs).length > 0;
-    if (video.processed_status === "processing" && hasJobs) {
-      return (
-        <span className="c-progress processing">
-          <Loader2 className="h-3 w-3 flex-none animate-spin" aria-hidden="true" />
-          <span className="min-w-0 truncate">{stageMessage(activeJobFor(video.id), t)}</span>
-          <span className="accent flex-none">{Math.round(pipelineProgressFor(video.id) * 100)}%</span>
-        </span>
-      );
-    }
-    if (video.processed_status === "failed") {
-      return <span className="c-progress err">{t("home.processingFailedMeta")}</span>;
-    }
     if (progress.ratio >= WATCHED_RATIO) {
       return <span className="c-progress ok">{`✓ ${t("home.watched")}`}</span>;
     }
@@ -653,11 +652,67 @@ export function CourseLibraryView({
         </span>
       );
     }
-    return <span className="c-progress">{t("home.notWatched")}</span>;
+    return <span className="c-progress is-unwatched">{t("home.notWatched")}</span>;
   }
 
   // 「继续学习」hero 卡：该课程最近打开、且看了但没看完的视频，一键回到工作台
   // （播放器自带断点续播）。搜索过滤时不显示（那会儿用户在找别的）。
+  const courseSummaries = selectedCourseId && videos.length > 0 ? videos.map(summaryFor) : [];
+  const courseReadyCount = courseSummaries.filter((summary) => summary.status === "done").length;
+  const coursePartialCount = courseSummaries.filter((summary) => summary.status === "partial" || summary.status === "failed").length;
+  const courseActiveCount = courseSummaries.filter((summary) => summary.status === "running" || summary.status === "queued").length;
+  const courseEnqueued = queue.lastEnqueued?.courseId === selectedCourseId ? queue.lastEnqueued.count : null;
+  const courseAllReady =
+    videos.length > 0 &&
+    courseReadyCount === videos.length &&
+    coursePartialCount === 0 &&
+    courseActiveCount === 0;
+  const hasPendingPreprocess = visibleVideos.some((video) => summaryFor(video).status !== "done");
+
+  function renderPreprocessNotice() {
+    if (!selectedCourseId || videos.length === 0) return null;
+    if (courseAllReady && courseEnqueued == null) {
+      return null;
+    }
+    const targets = videos.filter((video) => canPreprocess(summaryFor(video)));
+    if (courseAllReady) {
+      return (
+        <section aria-label={t("home.preprocessCourse")} className="ca-course-preprocess is-compact">
+          <div className="flex min-w-0 flex-1 items-center gap-2 text-xs text-[var(--text-muted)]">
+            <Check className="h-3.5 w-3.5 flex-none text-[var(--status-ok)]" aria-hidden="true" />
+            <span>{t("home.preprocessAllReadySummary", { total: videos.length })}</span>
+            {courseEnqueued != null && (
+              <span role="status" className="text-[var(--accent-text)]">
+                · {courseEnqueued > 0 ? t("home.preprocessEnqueued", { count: courseEnqueued }) : t("home.preprocessNothingPending")}
+              </span>
+            )}
+          </div>
+          <Button variant="ghost" size="sm" className="ca-touch-44 h-7 px-2.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-strong)]" onClick={() => setPreprocessDetails("course")}>
+            {t("home.preprocessDetails")}
+          </Button>
+        </section>
+      );
+    }
+    return <section aria-label={t("home.preprocessCourse")} className="ca-course-preprocess">
+      <div className="min-w-0 flex-1">
+        <p className="text-sm text-[var(--text-normal)]">{t("home.preprocessCourseSummary", { total: videos.length, ready: courseReadyCount, partial: coursePartialCount, active: courseActiveCount })}</p>
+        <p className="mt-1 text-xs text-[var(--text-muted)]">{t("home.preprocessScopeHint")}</p>
+        {courseEnqueued != null && <p role="status" className="mt-1 text-xs text-[var(--accent-text)]">{courseEnqueued > 0 ? t("home.preprocessEnqueued", { count: courseEnqueued }) : t("home.preprocessNothingPending")}</p>}
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <Button variant="outline" size="sm" className="ca-touch-44" onClick={() => setPreprocessDetails("course")}>{t("home.preprocessDetails")}</Button>
+        {courseActiveCount > 0 && <>
+          <Button variant="outline" size="sm" className="ca-touch-44" onClick={onOpenQueue}>{t("home.batchPreprocessViewQueue")}</Button>
+          {queue.pauseCourseProcessing && (
+            <Button variant="outline" size="sm" className="ca-touch-44" onClick={() => void queue.pauseCourseProcessing(selectedCourseId)}>{t("home.preprocessPauseCourse")}</Button>
+          )}
+          <Button variant="outline" size="sm" className="ca-touch-44" onClick={() => void queue.cancelCourseProcessing(selectedCourseId)}>{t("home.preprocessStopCourse")}</Button>
+        </>}
+        {targets.length > 0 && <Button variant="primary" size="sm" className="ca-touch-44" onClick={() => startProcessingMany(targets)}>{t("home.preprocessCourseCount", { count: targets.length })}</Button>}
+      </div>
+    </section>;
+  }
+
   function renderContinueBanner() {
     if (!selectedCourseId || normalizedQuery) return null;
     const lastId = readLastVideoId(selectedCourseId);
@@ -675,25 +730,21 @@ export function CourseLibraryView({
         aria-label={t("home.continueLearning", { title: displayTitle(lastVideo.title) })}
         onClick={() => openVideo(lastId)}
       >
-        <span className="ca-continue-cover">
-          <VideoCover
-            videoId={lastVideo.id}
-            className="absolute inset-0 h-full w-full"
-          />
-          <span className="ov-bar" aria-hidden="true">
-            <i style={{ width: `${progress.ratio * 100}%` }} />
-          </span>
+        <span className="ca-continue-play" aria-hidden="true">
+          <Play className="h-4 w-4 fill-current" />
         </span>
         <span className="min-w-0 flex-1 text-left">
           <span className="ca-continue-label">{t("home.continueLearningLabel")}</span>
           <span className="ca-continue-title truncate">{displayTitle(lastVideo.title)}</span>
+        </span>
+        <span className="ca-continue-right">
           <span className="ca-continue-pos">
             {t("home.continueAt", { time: formatMs(positionMs) })}
             <span className="ca-continue-pct"> · {t("home.watchedPercentShort", { percent })}</span>
           </span>
-        </span>
-        <span className="ca-continue-play" aria-hidden="true">
-          <Play className="h-5 w-5" />
+          <span className="ca-continue-bar" aria-hidden="true">
+            <i style={{ width: `${progress.ratio * 100}%` }} />
+          </span>
         </span>
       </button>
     );
@@ -706,11 +757,12 @@ export function CourseLibraryView({
     function renderLibrarySkeleton() {
       if (view === "list") {
         return (
-          <div className="ca-list" role="status" aria-label={t("home.loadingVideos")}>
+          <div className="ca-list ca-list-preprocess" role="status" aria-label={t("home.loadingVideos")}>
             <div className="ca-list-head">
               <span>{t("home.colName")}</span>
               <span className="h-progress">{t("home.colProgress")}</span>
               <span className="h-dur">{t("home.colDuration")}</span>
+              <span className="h-preprocess">{t("home.preprocessColumn")}</span>
             </div>
             {Array.from({ length: 6 }).map((_, index) => (
               <div key={index} className="ca-row" aria-hidden="true">
@@ -755,7 +807,11 @@ export function CourseLibraryView({
 
     return (
       <div className="ca-main-col">
-        <header className="ca-topbar">
+        {preprocessDetails && <PreprocessingDetails key={preprocessDetails}
+          title={selectedCourse?.name ?? t("home.courseVideos")} videos={videos}
+          initialVideoId={preprocessDetails === "course" ? undefined : preprocessDetails}
+          queue={queue} onClose={() => setPreprocessDetails(null)} onOpenVideo={openVideo} />}
+        <header className="ca-topbar" data-tauri-drag-region>
           <div className="tb-lead">
             {isPhoneDevice && (
               <button
@@ -767,6 +823,22 @@ export function CourseLibraryView({
               >
                 <ChevronLeft className="h-5 w-5" />
               </button>
+            )}
+            {selectedCourse && (
+              <span
+                className="ca-course-album-art"
+                style={{ background: courseAlbumTone(selectedCourse.name) }}
+                aria-hidden="true"
+              >
+                {videos[0] ? (
+                  <VideoCover
+                    videoId={videos[0].id}
+                    className="absolute inset-0 h-full w-full"
+                  />
+                ) : (
+                  <span>{selectedCourse.name.slice(0, 1)}</span>
+                )}
+              </span>
             )}
             <div className="tb-titles">
               {/* h1 给课程名（用户关心「我在哪个课程」），数量降为副标题。 */}
@@ -782,6 +854,22 @@ export function CourseLibraryView({
                         <span className="ca-sub-progress" aria-hidden="true">
                           <i style={{ width: `${(watchedCount / videos.length) * 100}%` }} />
                         </span>
+                      </>
+                    )}
+                    {courseAllReady && courseEnqueued == null && (
+                      <>
+                        <span aria-hidden="true"> · </span>
+                        <span className="inline-flex items-center gap-1 text-[var(--status-ok)]">
+                          <Check className="inline h-3.5 w-3.5" aria-hidden="true" />
+                          <span>{t("home.preprocessAllReadySummary", { total: videos.length })}</span>
+                        </span>
+                        <button
+                          type="button"
+                          className="ml-2 text-xs text-[var(--text-muted)] underline decoration-[var(--line)] underline-offset-2 transition hover:text-[var(--text-strong)]"
+                          onClick={() => setPreprocessDetails("course")}
+                        >
+                          {t("home.preprocessDetails")}
+                        </button>
                       </>
                     )}
                   </>
@@ -870,18 +958,24 @@ export function CourseLibraryView({
                   onClick={onOpenConcepts}
                   className="ca-touch-44"
                 >
-                  <Lightbulb className="h-4 w-4" />
+                  <IconKnowledgeConstellation className="h-4 w-4 text-[var(--folio-2)]" />
                   {t("home.knowledgePoints")}
                 </Button>
               )}
               <ImportVideoButton
                 courseId={selectedCourseId}
                 onStartProcessing={startProcessing}
+                openRequest={
+                  importRequest?.courseId === selectedCourseId ? importRequest.token : 0
+                }
+                onOpenRequestHandled={onImportRequestHandled}
               />
             </div>
           )}
         </header>
-        <div className="ca-scroll">
+        <div className="ca-scroll" ref={libraryScrollRef}
+          onScroll={(event) => libraryScrollPositions.set(scrollKey, event.currentTarget.scrollTop)}>
+          {renderPreprocessNotice()}
           {recorrectError && (
             <ErrorNote
               error={recorrectError}
@@ -959,15 +1053,18 @@ export function CourseLibraryView({
               disabled={renamingVideo !== null || normalizedQuery !== ""}
               onReorder={(orderedIds) => reorderVideos.mutate(orderedIds)}
             >
-              <div className="ca-list">
+              <div className={hasPendingPreprocess ? "ca-list ca-list-preprocess" : "ca-list"}>
                 <div className="ca-list-head">
                   <span>{t("home.colName")}</span>
                   <span className="h-progress">{t("home.colProgress")}</span>
                   <span className="h-dur">{t("home.colDuration")}</span>
+                  {hasPendingPreprocess && (
+                    <span className="h-preprocess">{t("home.preprocessColumn")}</span>
+                  )}
                 </div>
-                {visibleVideos.map((video) => (
+                {visibleVideos.map((video, index) => (
                   <SortableVideoItem key={video.id} id={video.id}>
-                    {renderVideoListRow(video)}
+                    {renderVideoListRow(video, index)}
                   </SortableVideoItem>
                 ))}
               </div>
@@ -1026,10 +1123,13 @@ export function CourseLibraryView({
       <LibraryOverview
         courses={courses}
         onSelectCourse={onSelectCourse}
+        onPreprocessCourse={onPreprocessCourse}
         onResume={onResume}
-        onCreateCourse={() => void createCourse()}
+        onCreateCourse={createCourse}
         creatingCourse={creatingCourse}
         createError={createError}
+        onOpenDashboard={onOpenDashboard}
+        onImportToCourse={onImportToCourse}
       />
     );
   }

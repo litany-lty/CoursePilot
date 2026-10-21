@@ -153,4 +153,33 @@ describe("MindmapPanel", () => {
     expect(await screen.findByText(/还没有脑图/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "生成" })).toBeInTheDocument();
   });
+
+  it("switches to a readable outline view with clickable timestamps without unmounting the SVG", async () => {
+    mockIpc.ai.getMindmap.mockResolvedValue("# 核心概念\n- 牛顿第二定律 [01:25]");
+    const { container } = renderPanel();
+
+    const outlineBtn = await screen.findByRole("button", { name: "大纲" });
+    fireEvent.click(outlineBtn);
+
+    expect(screen.getByText("核心概念")).toBeInTheDocument();
+    expect(screen.getByText("牛顿第二定律")).toBeInTheDocument();
+    const tsBtn = screen.getByRole("button", { name: "01:25" });
+    expect(tsBtn).toBeInTheDocument();
+    // SVG 仍留在 DOM 中（仅隐藏），切回导图时无需重挂实例。
+    expect(container.querySelector("svg.hidden")).not.toBeNull();
+  });
+
+  it("preserves prose time ranges like 子时23:00至01:00 without turning them into seek buttons or deleting text (Q02)", async () => {
+    mockIpc.ai.getMindmap.mockResolvedValue(
+      "# 十二时辰\n- 子时23:00至01:00\n- 课程重点 [02:15]",
+    );
+    renderPanel();
+
+    fireEvent.click(await screen.findByRole("button", { name: "大纲" }));
+
+    expect(screen.getByText("子时23:00至01:00")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "23:00" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "01:00" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "02:15" })).toBeInTheDocument();
+  });
 });

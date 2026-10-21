@@ -6,14 +6,16 @@
    color-mix() 整条失效。 */
 :root,
 .ca-app {
-  --accent: #2f6cea;
-  --accent-press: #255cd0;
-  --on-accent: #ffffff;
-  --on-accent-press: #ffffff;
-  --accent-weak: #eef3fd;
-  --accent-weak-2: #e3ecfc;
-  --accent-text: #2a63d8;
-  --video-accent: #7aa6ff;
+  --accent: #1c3330;
+  --accent-press: #142624;
+  --on-accent: #faf8f3;
+  --on-accent-press: #faf8f3;
+  --accent-weak: #e3efea;
+  --accent-weak-2: #d0e4dc;
+  --accent-text: #235047;
+  --video-accent: #8ac2b4;
+  --color-primary: #1c3330;
+  --color-primary-foreground: #faf8f3;
   --bg-app: var(--surface-app);
   --bg-sidebar: var(--surface-sidebar);
   --bg-panel: var(--surface-panel);
@@ -26,43 +28,38 @@
   --line: var(--border-subtle);
   --line-soft: var(--border-faint);
   --line-strong: var(--border-strong);
-  --r-sm: 10px;
-  --r-md: 14px;
-  --r-lg: 18px;
-  /* 签名视觉语言：全应用唯一反复出现的动态渐变，构成「学习中」的辨识记忆点。
-     --grad-accent：进度条/进度环统一的「强调色→亮调」扫描，柔和、永远与当前强调色和谐；
-     --grad-brand：logo 与主强调面用更浓更彩的一档，负责品牌存在感。 */
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
   --grad-accent: linear-gradient(
     120deg,
     var(--accent) 0%,
-    color-mix(in srgb, var(--accent) 60%, #ffffff) 100%
+    #235047 100%
   );
   --grad-brand: linear-gradient(
     135deg,
-    var(--accent) 12%,
-    color-mix(in srgb, var(--accent) 46%, #7d6bf0) 100%
+    #1c3330 0%,
+    #235047 100%
   );
-  /* 播放进度（seek）专用渐变，主题感知：
-     浅色默认就是壳层 --grad-accent（白底上色深、对比足）；深色被 .ca-app[data-theme=dark]
-     覆盖为基于 --video-accent 的版本——那是给近黑面派生的亮色，解决 --accent 在深色控制栏
-     上仅 ~2.9:1（低于非文字 3:1）的问题。seek/ProgressBar 在浅色(白)与深色(暗)控制栏下
-     都使用这个 token。 */
-  --grad-video-progress: var(--grad-accent);
+  /* 播放进度（seek）专用轨道色：温润青瓷亮轨 #8ac2b4 */
+  --grad-video-progress: linear-gradient(
+    90deg,
+    #74b0a1 0%,
+    var(--video-accent) 100%
+  );
   /* 层级刻度（从低到高），新增浮层时请引用这些变量而非裸写数字： */
-  --z-rail: 5; /* 工作台细侧栏 */
+  --z-rail: 40; /* 工作台细侧栏（高于顶栏 z-index:20，防止折叠态 tooltip 被顶栏截断） */
   --z-sidebar: 40; /* 宽屏完整侧栏 */
   --z-bottom-tab: 45; /* 窄屏底部 Tab */
   --z-fullscreen: 50; /* 播放器全屏 */
   --font: var(--font-app);
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
-  /* 动效节奏：统一时长，别处别裸写 0.12s/0.3s。 */
-  --dur-fast: 0.12s;
+  /* 动效节奏：操作反馈 120—180ms，面板 180—240ms */
+  --dur-fast: 0.14s;
   --dur: 0.18s;
-  --dur-slow: 0.28s;
-  --ease: cubic-bezier(.22, .61, .36, 1);
-  /* 字阶（scoped，勿放 @theme 以免覆盖 Tailwind 全局 text-*）。
-     映射参考：--fs-2xs≈text-[11px]＝text-xs，--fs-xs≈text-xs，--fs-sm≈text-sm，
-     --fs-md≈text-[15px]，--fs-lg≈text-[17px]，--fs-xl≈text-[20px]，--fs-2xl≈text-[28px]。 */
+  --dur-slow: 0.22s;
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  /* 字阶（scoped，勿放 @theme 以免覆盖 Tailwind 全局 text-*） */
   --fs-2xs: 11px;
   --fs-xs: 12px;
   --fs-sm: 13px;
@@ -79,33 +76,82 @@
   --lh-2xl: 1.25;
 }
 
-/* 应用外壳本身的布局；只属于 .ca-app，不能跟着上面的令牌挂到 :root（否则 <html> 也变成网格）。 */
+/* 应用外壳布局：Apple Music 式漫射丝绸氛围底光 + 44px 高饱和毛玻璃折射基底。 */
 .ca-app {
   height: 100%;
   width: 100%;
   min-height: 0;
   display: grid;
-  grid-template-columns: 56px 256px minmax(0, 1fr);
+  grid-template-columns: 232px minmax(0, 1fr);
   transition: grid-template-columns 0.18s var(--ease);
-  background: var(--bg-app);
+  background-color: var(--bg-app);
+  background-image:
+    radial-gradient(1100px 680px at 0% 0%, var(--ambient-1) 0%, transparent 72%),
+    radial-gradient(960px 620px at 100% 0%, var(--ambient-2) 0%, transparent 70%),
+    radial-gradient(980px 640px at 50% 100%, var(--ambient-3) 0%, transparent 74%);
   color: var(--text-1);
   font-family: var(--font);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   overflow: hidden;
   position: relative;
 }
 
+/* 禁用全屏深色缩略图模糊涂抹（根治图 2 整页发脏发暗问题）。 */
+.ca-app-backdrop,
+.ca-app-backdrop-img,
+.ca-app-backdrop-scrim {
+  display: none !important;
+}
+
+/* AI 伴读面板外壳：v3 Level 1 悬浮岛玻璃（高透磨砂 + 顶缘高光棱边） */
+.ca-assistant-panel {
+  background-color: var(--glass-panel-bg);
+  background-image: linear-gradient(
+    165deg,
+    rgb(255 255 255 / 0.78) 0%,
+    rgb(246 243 236 / 0.64) 100%
+  );
+  -webkit-backdrop-filter: var(--glass-blur-panel);
+  backdrop-filter: var(--glass-blur-panel);
+  border: 1px solid var(--glass-border-outer);
+  box-shadow: var(--glass-highlight-inner), var(--shadow-pop);
+}
+
+[data-theme="dark"] .ca-assistant-panel {
+  background-image: linear-gradient(
+    165deg,
+    rgb(38 42 38 / 0.76) 0%,
+    rgb(22 24 21 / 0.64) 100%
+  );
+}
+
 :root[data-theme="dark"],
 .ca-app[data-theme="dark"] {
-  --accent-weak: #1a2640;
-  --accent-weak-2: #22335a;
-  --accent-text: #7aa6ff;
-  --video-accent: #7aa6ff;
-  /* 深色控制栏是近黑面：seek 填充改用 --video-accent（为近黑派生的亮色）渐层，
-     起始端 ≥4.5:1、亮化端更高，全程满足非文字 3:1。 */
-  --grad-video-progress: linear-gradient(
+  --accent: #d4e4df;
+  --accent-press: #bfd5ce;
+  --on-accent: #132422;
+  --on-accent-press: #0e1b19;
+  --accent-weak: #213632;
+  --accent-weak-2: #2b4540;
+  --accent-text: #a8d1c4;
+  --video-accent: #8ac2b4;
+  --color-primary: #d4e4df;
+  --color-primary-foreground: #132422;
+  --grad-accent: linear-gradient(
     120deg,
-    var(--video-accent) 0%,
-    color-mix(in srgb, var(--video-accent) 50%, #ffffff) 100%
+    #a8d1c4 0%,
+    #d4e4df 100%
+  );
+  --grad-brand: linear-gradient(
+    135deg,
+    #213632 0%,
+    #31524b 100%
+  );
+  --grad-video-progress: linear-gradient(
+    90deg,
+    #74b0a1 0%,
+    var(--video-accent) 100%
   );
 }
 

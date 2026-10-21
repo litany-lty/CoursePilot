@@ -1,1 +1,44 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" aria-hidden="true" role="img" class="iconify iconify--logos" width="31.88" height="32" preserveAspectRatio="xMidYMid meet" viewBox="0 0 256 257"><defs><linearGradient id="IconifyId1813088fe1fbc01fb466" x1="-.828%" x2="57.636%" y1="7.652%" y2="78.411%"><stop offset="0%" stop-color="#41D1FF"></stop><stop offset="100%" stop-color="#BD34FE"></stop></linearGradient><linearGradient id="IconifyId1813088fe1fbc01fb467" x1="43.376%" x2="50.316%" y1="2.242%" y2="89.03%"><stop offset="0%" stop-color="#FFEA83"></stop><stop offset="8.333%" stop-color="#FFDD35"></stop><stop offset="100%" stop-color="#FFA800"></stop></linearGradient></defs><path fill="url(#IconifyId1813088fe1fbc01fb466)" d="M255.153 37.938L134.897 252.976c-2.483 4.44-8.862 4.466-11.382.048L.875 37.958c-2.746-4.814 1.371-10.646 6.827-9.67l120.385 21.517a6.537 6.537 0 0 0 2.322-.004l117.867-21.483c5.438-.991 9.574 4.796 6.877 9.62Z"></path><path fill="url(#IconifyId1813088fe1fbc01fb467)" d="M185.432.063L96.44 17.501a3.268 3.268 0 0 0-2.634 3.014l-5.474 92.456a3.268 3.268 0 0 0 3.997 3.378l24.777-5.718c2.318-.535 4.413 1.507 3.936 3.838l-7.361 36.047c-.495 2.426 1.782 4.5 4.151 3.78l15.304-4.649c2.372-.72 4.652 1.36 4.15 3.788l-11.698 56.621c-.732 3.542 3.979 5.473 5.943 2.437l1.313-2.028l72.516-144.72c1.215-2.423-.88-5.186-3.54-4.672l-25.505 4.922c-2.396.462-4.435-1.77-3.759-4.114l16.646-57.705c.677-2.35-1.37-4.583-3.769-4.113Z"></path></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <defs>
+    <linearGradient id="ql-bg" x1="160" y1="100" x2="864" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2E6B5E" />
+      <stop offset="48%" stop-color="#1D463E" />
+      <stop offset="100%" stop-color="#0F2420" />
+    </linearGradient>
+    <radialGradient id="ql-glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(340 210) rotate(42) scale(560 440)">
+      <stop offset="0%" stop-color="#7AD3BE" stop-opacity="0.42" />
+      <stop offset="55%" stop-color="#3E8E7C" stop-opacity="0.14" />
+      <stop offset="100%" stop-color="#0F2420" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="ql-card" x1="270" y1="260" x2="540" y2="760" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.96" />
+      <stop offset="100%" stop-color="#E6EFEA" stop-opacity="0.88" />
+    </linearGradient>
+    <linearGradient id="ql-prism" x1="450" y1="290" x2="780" y2="720" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9BE8D5" />
+      <stop offset="52%" stop-color="#52B69E" />
+      <stop offset="100%" stop-color="#287664" />
+    </linearGradient>
+    <linearGradient id="ql-spark" x1="650" y1="250" x2="730" y2="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFD27D" />
+      <stop offset="100%" stop-color="#E68A2E" />
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#ql-bg)" />
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#ql-glow)" />
+  <rect x="102" y="102" width="820" height="820" rx="183" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="4" />
+  <rect x="276" y="272" width="248" height="480" rx="56" fill="url(#ql-card)" />
+  <rect x="332" y="366" width="116" height="22" rx="11" fill="#1E463E" fill-opacity="0.82" />
+  <rect x="332" y="422" width="88" height="22" rx="11" fill="#2A6256" fill-opacity="0.62" />
+  <rect x="332" y="478" width="104" height="22" rx="11" fill="#D9822B" fill-opacity="0.88" />
+  <rect x="332" y="534" width="72" height="22" rx="11" fill="#2A6256" fill-opacity="0.45" />
+  <path
+    d="M476 340C476 299.5 520.8 275.2 554.8 297.2L752.4 425.2C783.2 445.1 783.2 490.9 752.4 510.8L554.8 638.8C520.8 660.8 476 636.5 476 596V340Z"
+    fill="url(#ql-prism)"
+    stroke="#FFFFFF"
+    stroke-opacity="0.48"
+    stroke-width="5"
+    stroke-linejoin="round"
+  />
+  <circle cx="696" cy="296" r="34" fill="url(#ql-spark)" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="4" />
+</svg>

@@ -10,7 +10,7 @@ import { TableRow } from "@tiptap/extension-table-row";
 import { TableHeader } from "@tiptap/extension-table-header";
 import { TableCell } from "@tiptap/extension-table-cell";
 import { type ExportItem } from "./ExportMenu";
-import { Sparkles } from "lucide-react";
+import { Clock, Sparkles } from "lucide-react";
 import { Button } from "@/ui/button";
 import { TextSkeleton } from "@/ui/skeleton";
 import { ErrorNote } from "@/ui/ErrorNote";
@@ -31,6 +31,8 @@ import { MathNode } from "./notes/mathNode";
 import { NotesToolbar } from "./notes/NotesToolbar";
 import { TimestampToggle } from "./TimestampToggle";
 import { useTimestampPrefs } from "@/stores/timestampPrefs";
+import { formatMs } from "@/lib/time";
+import { usePlayer } from "@/stores/player";
 import {
   notesCoordinator,
   type NotesSaveStatus,
@@ -262,7 +264,19 @@ export function NotesPanel({ videoId }: { videoId: string }) {
       {editor && <NotesToolbar editor={editor} />}
       {(writeState.status === "error" ||
         (!notesQuery.isPending && !notesQuery.isError)) && (
-        <div className="flex flex-none justify-end border-b border-[var(--border-subtle)] px-3 py-2">
+        <div className="flex flex-none items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              const stamp = formatMs(usePlayer.getState().currentMs);
+              void notesCoordinator.appendAnswer(videoId, `[${stamp}] `);
+            }}
+            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium text-[var(--text-muted)] transition hover:bg-[var(--surface-card-hover)] hover:text-[var(--text-strong)]"
+            title={t("notes.insertTimestamp", "插入当前播放时间戳")}
+          >
+            <Clock className="h-3 w-3" />
+            {t("notes.insertTimestampShort", "插入时间戳")}
+          </button>
           <span
             role="status"
             aria-live="polite"
@@ -350,6 +364,8 @@ export function NotesPanel({ videoId }: { videoId: string }) {
         onRegenerate={() => void requestGenerate()}
         regenerating={generate.isPending}
         hasContent={Boolean(localDraft ?? notesContent) || hasLocalEdits}
+        confirmRegenerate={false}
+        regenerateTitle={t("notes.regenerateReplaceTitle")}
         stale={stale.has("notes")}
         exportItems={
           (notesQuery.isPending || notesQuery.isError) && !localDraft ? [] : exportItems

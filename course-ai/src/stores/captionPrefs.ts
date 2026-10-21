@@ -6,8 +6,8 @@ export type CaptionMode = "original" | "bilingual" | "translation";
 export const TRANSLATION_LANGS = ["zh", "en", "ja", "ko"] as const;
 export type TranslationLang = (typeof TRANSLATION_LANGS)[number];
 
-const MODE_KEY = "course-ai-caption-mode";
-const LANG_KEY = "course-ai-translation-lang";
+const MODE_KEY = "quick-learning-caption-mode";
+const LANG_KEY = "quick-learning-translation-lang";
 const MODES: CaptionMode[] = ["original", "bilingual", "translation"];
 
 function read<T extends string>(key: string, allowed: readonly T[], fallback: T): T {

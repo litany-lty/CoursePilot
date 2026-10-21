@@ -21,12 +21,19 @@ pub struct UsageTotals {
     pub label: String,
     pub model: String,
     pub calls: i64,
+    /// 供应商未返回 usage 的调用次数（与 0 token 区分，不污染缓存命中率）。
+    pub unknown_usage_calls: i64,
     pub prompt_tokens: i64,
     /// 输入里命中前缀缓存的部分。它和 prompt_tokens 的比值就是这一档的缓存命中率。
     pub cached_tokens: i64,
     pub completion_tokens: i64,
     /// 计费在输出里、但我们只读正式回答、并不使用的思考 token。
     pub reasoning_tokens: i64,
+    /// 累计请求耗时（毫秒，单调时钟计量）。
+    pub total_latency_ms: i64,
+    /// 流式接口真实记录到首包的样本数与累计 TTFT（非流式不伪造）。
+    pub ttft_samples: i64,
+    pub total_ttft_ms: i64,
 }
 
 type Key = (String, String);
@@ -39,6 +46,16 @@ fn store() -> &'static Mutex<HashMap<Key, UsageTotals>> {
 /// 记一次调用。端点没报用量时不要调用它——那样会把「没报」记成「零消耗」，
 /// 命中率算出来是假的。
 pub fn record(label: &str, model: &str, usage: &Usage) {
+    record_with_latency(label, model, usage, 0, None);
+}
+
+pub fn record_with_latency(
+    label: &str,
+    model: &str,
+    usage: &Usage,
+    latency_ms: i64,
+    ttft_ms: Option<i64>,
+) {
     let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
     let entry = guard
         .entry((label.to_string(), model.to_string()))
@@ -52,6 +69,30 @@ pub fn record(label: &str, model: &str, usage: &Usage) {
     entry.cached_tokens += usage.cached_tokens;
     entry.completion_tokens += usage.completion_tokens;
     entry.reasoning_tokens += usage.reasoning_tokens;
+    entry.total_latency_ms += latency_ms.max(0);
+    if let Some(ttft) = ttft_ms {
+        entry.ttft_samples += 1;
+        entry.total_ttft_ms += ttft.max(0);
+    }
+}
+
+/// 端点未返回 usage 时记录调用次数与耗时，不把 token 记为 0。
+pub fn record_unknown_usage(label: &str, model: &str, latency_ms: i64, ttft_ms: Option<i64>) {
+    let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard
+        .entry((label.to_string(), model.to_string()))
+        .or_insert_with(|| UsageTotals {
+            label: label.to_string(),
+            model: model.to_string(),
+            ..Default::default()
+        });
+    entry.calls += 1;
+    entry.unknown_usage_calls += 1;
+    entry.total_latency_ms += latency_ms.max(0);
+    if let Some(ttft) = ttft_ms {
+        entry.ttft_samples += 1;
+        entry.total_ttft_ms += ttft.max(0);
+    }
 }
 
 /// 各档累计用量，输入 token 多的排前面（花钱多的先看见）。
@@ -65,6 +106,7 @@ pub fn totals() -> Vec<UsageTotals> {
     out.sort_by(|a, b| {
         b.prompt_tokens
             .cmp(&a.prompt_tokens)
+            .then(b.calls.cmp(&a.calls))
             .then(a.label.cmp(&b.label))
     });
     out

@@ -30,8 +30,16 @@ import type {
 export const pipeline = {
   process: (videoId: string): Promise<void> =>
     invoke("cmd_process_video", { videoId }),
+  processMany: (videoIds: string[]): Promise<void> =>
+    invoke("cmd_process_videos", { videoIds }),
   cancel: (videoId: string): Promise<void> =>
     invoke("cmd_cancel_processing", { videoId }),
+  cancelAll: (): Promise<void> => invoke("cmd_cancel_all_processing"),
+  pause: (videoId: string): Promise<void> =>
+    invoke("cmd_pause_processing", { videoId }),
+  pauseAll: (): Promise<void> => invoke("cmd_pause_all_processing"),
+  rerunStage: (videoId: string, stage: string): Promise<void> =>
+    invoke("cmd_rerun_stage", { videoId, stage }),
   dismiss: (videoId: string): Promise<void> =>
     invoke("cmd_dismiss_processing_video", { videoId }),
   // 已有字幕时「仅重新纠错」：回到原始稿 + 重跑 AI 纠错，不重新识别。
@@ -42,11 +50,38 @@ export const pipeline = {
   active: (): Promise<Video[]> => invoke("cmd_list_processing_videos"),
 };
 
+export const playbackMarks = {
+  list: (videoId: string) =>
+    invoke<import("@/lib/playbackMarks").PlaybackMark[]>("cmd_list_playback_marks", { videoId }),
+  mark: (videoId: string) =>
+    invoke<import("@/lib/playbackMarks").PlaybackMark[]>("cmd_mark_playback", { videoId }),
+};
+
+export type TranscriptReview = {
+  video_id: string;
+  topic: string;
+  content_type: string;
+  term_count: number;
+  replacement_count: number;
+};
+
+export type SentenceOptimizeResult = {
+  before_count: number;
+  after_count: number;
+  added_count: number;
+};
+
 export const transcripts = {
   list: (videoId: string): Promise<TranscriptSegment[]> =>
     invoke("cmd_list_transcripts", { videoId }),
   update: (segmentId: number, text: string): Promise<void> =>
     invoke("cmd_update_transcript", { segmentId, text }),
+  optimizeSentences: (videoId: string): Promise<SentenceOptimizeResult> =>
+    invoke("cmd_optimize_transcript_sentences", { videoId }),
+  review: (videoId: string): Promise<TranscriptReview | null> =>
+    invoke("cmd_get_transcript_review", { videoId }),
+  runReview: (videoId: string): Promise<TranscriptReview> =>
+    invoke("cmd_review_transcript", { videoId }),
 };
 
 export const translation = {

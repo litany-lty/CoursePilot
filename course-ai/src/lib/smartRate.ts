@@ -29,8 +29,8 @@ export interface SmartRateOptions {
 }
 
 export const DEFAULT_SMART_RATE_OPTIONS: SmartRateOptions = {
-  maxMultiplier: 1.5,
-  step: 0.1,
+  maxMultiplier: 1.25,
+  step: 0.05,
   minRunMs: 15_000,
   windowMs: 20_000,
   stepMs: 5_000,

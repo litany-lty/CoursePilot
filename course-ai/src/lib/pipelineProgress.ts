@@ -62,6 +62,7 @@ const DETAIL_LABEL_KEY: Record<string, string> = {
   "识别课件文字": "pipelineProgress.details.ocrSlides",
   "没有找到课件页，已跳过": "pipelineProgress.details.noSlides",
   "排队中": "pipelineProgress.details.queued",
+  "排队中，同时最多处理 2 个": "pipelineProgress.details.queuedLimited",
   "准备讲稿": "pipelineProgress.details.preparingTranscript",
   "正在请求模型划分章节": "pipelineProgress.details.requestingChapters",
   "解析章节": "pipelineProgress.details.parsingChapters",
@@ -75,6 +76,8 @@ const DETAIL_LABEL_KEY: Record<string, string> = {
   "写入摘要": "pipelineProgress.details.savingSummary",
   "正在请求模型整理笔记": "pipelineProgress.details.requestingNotes",
   "写入笔记": "pipelineProgress.details.savingNotes",
+  "正在准备处理": "pipelineProgress.details.preparing",
+  "已暂停": "pipelineProgress.details.paused",
   "已取消": "pipelineProgress.details.canceled",
   "应用已重启，处理被中断，请重试": "pipelineProgress.details.interruptedByRestart",
 };
@@ -103,6 +106,13 @@ function localizedDetail(detail: string, t: Translate): string | undefined {
   if (match) return t("pipelineProgress.details.usingModel", { model: match[1] });
   match = detail.match(/^Whisper 识别中（(.+)）$/);
   if (match) return t("pipelineProgress.details.whisperAsr", { language: match[1] });
+  match = detail.match(/^Whisper 识别 (\d+)\/(\d+) 段$/);
+  if (match) {
+    return t("pipelineProgress.details.whisperChunk", {
+      done: Number(match[1]),
+      total: Number(match[2]),
+    });
+  }
   match = detail.match(/^云端识别中（阿里云 (.+)）$/);
   if (match) return t("pipelineProgress.details.aliyunAsr", { model: match[1] });
   match = detail.match(/^提取到 (\d+) 页课件$/);
@@ -136,6 +146,7 @@ export function currentStage(byStage: Record<string, StageJob>): StageJob | unde
   return (
     list.find((job) => job.status === "running") ??
     list.find((job) => job.status === "failed") ??
+    list.find((job) => job.status === "canceled" && job.message?.trim() === "已暂停") ??
     list.find((job) => job.status === "pending") ??
     list[list.length - 1]
   );
@@ -144,18 +155,29 @@ export function currentStage(byStage: Record<string, StageJob>): StageJob | unde
 /**
  * 整条流水线的完成度（0..1）。
  *
- * 每个阶段等权。跳过（canceled）按已完成算——没配大模型时那几步会整体跳过，
- * 若按未完成计，视频永远停在六成，而它其实已经处理完了。
+ * 每个阶段等权，分母固定，避免阶段记录陆续加载时进度倒退。
+ * canceled 同时表示业务跳过和用户停止，只有明确的业务跳过才计作完成。
  */
+const SKIPPED_STAGE_MESSAGES = new Set([
+  "自带字幕，无需抽音轨",
+  "已在设置里关闭自动提取课件",
+  "音频没有画面，已跳过课件",
+  "没有找到课件页，已跳过",
+  "未配置大模型，已跳过自动生成（可在设置→大模型配置后手动生成）",
+  "已跳过：上一步因账号问题失败（余额、密钥或权限），接着跑也是同样结果。处理好之后，可在各面板右下角手动生成。",
+  "已跳过：生成讲稿提要的模型因账号问题失败，后续任务依赖同一份提要。处理好该 Profile 后，可在各面板右下角手动生成。",
+]);
+
 export function overallProgress(byStage: Record<string, StageJob>): number {
-  const list = orderedStages(byStage);
-  if (list.length === 0) return 0;
-  const total = list.reduce((sum, job) => {
-    if (job.status === "done" || job.status === "canceled") return sum + 1;
-    if (job.status === "failed") return sum;
+  const total = PIPELINE_STAGES.reduce((sum, stage) => {
+    const job = byStage[stage];
+    if (!job) return sum;
+    if (job.status === "done") return sum + 1;
+    if (job.status === "canceled") return sum + (SKIPPED_STAGE_MESSAGES.has(job.message?.trim() ?? "") ? 1 : 0);
+    if (job.status === "failed" || job.status === "pending") return sum;
     return sum + Math.max(0, Math.min(1, job.progress));
   }, 0);
-  return Math.max(0, Math.min(1, total / list.length));
+  return Math.max(0, Math.min(1, total / PIPELINE_STAGES.length));
 }
 
 /** 卡片上那行字：已知后端细节走 i18n，未知运行细节退回阶段名，失败保留诊断。 */

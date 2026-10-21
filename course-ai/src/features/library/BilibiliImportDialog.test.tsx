@@ -340,4 +340,37 @@ describe("BilibiliImportDialog", () => {
     finishImport({ id: "v1" });
     await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
   });
+
+  it("rejects invalid URL format inline without probing or showing retry (Q05)", () => {
+    mockTools.hasBilibiliCookies.mockResolvedValue(true);
+    renderDialog();
+
+    fireEvent.change(screen.getByLabelText("视频链接"), {
+      target: { value: "not-a-valid-url" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("请输入完整的视频链接，例如 https://…");
+    expect(within(alert).queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+    expect(mockTools.probeBilibili).not.toHaveBeenCalled();
+    expect(screen.queryByText("正在探测视频信息…")).not.toBeInTheDocument();
+  });
+
+  it("distinguishes probe failure from download failure (Q05)", async () => {
+    mockTools.hasBilibiliCookies.mockResolvedValue(true);
+    mockTools.probeBilibili.mockRejectedValue(
+      new Error("yt-dlp failed: Unsupported URL: https://example.com/nope"),
+    );
+    renderDialog();
+
+    fireEvent.change(screen.getByLabelText("视频链接"), {
+      target: { value: "https://example.com/nope" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("无法读取该视频信息，请检查链接是否可访问或是否需要登录");
+    expect(alert).not.toHaveTextContent("下载失败");
+  });
 });

@@ -250,7 +250,7 @@ export function RecycleBin({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col bg-[var(--surface-app)] text-[var(--text-normal)]">
+    <div className="flex h-full min-h-0 flex-1 flex-col bg-[var(--glass-reading-mask)] text-[var(--text-normal)]">
       <ViewHeader
         title={t("recycleBin.title")}
         description={t("recycleBin.description")}

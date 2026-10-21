@@ -1,6 +1,6 @@
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
-use crate::sidecar::{resolve, WHISPER};
+use crate::sidecar::{resolve, FFMPEG, WHISPER};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -158,9 +158,10 @@ pub async fn store_segments_with_backup(
     Ok(segs.len())
 }
 
-/// 把 whisper JSON 转成通用段（words_json 由 tokens 序列化）。
+/// 把 whisper JSON 转成通用段（words_json 由 tokens 序列化），并自动切分长段为「一句一行」。
 fn whisper_to_segments(json: &WhisperJson) -> AppResult<Vec<StoredSegment>> {
-    json.transcription
+    let raw_segs = json
+        .transcription
         .iter()
         .map(|segment| -> AppResult<StoredSegment> {
             let words_json = serde_json::to_string(
@@ -183,7 +184,8 @@ fn whisper_to_segments(json: &WhisperJson) -> AppResult<Vec<StoredSegment>> {
                 words_json,
             })
         })
-        .collect()
+        .collect::<AppResult<Vec<_>>>()?;
+    Ok(crate::commands::transcripts::split_stored_segments(&raw_segs))
 }
 
 pub fn parse_whisper_json(input: &str) -> AppResult<WhisperJson> {
@@ -232,6 +234,24 @@ fn whisper_threads() -> usize {
         .unwrap_or(4)
 }
 
+/// 播放期间降低本地 Whisper 的 CPU 线程预算（§6.1），优先保障前台视频解码与 UI 帧率。
+pub fn whisper_threads_for_playback(playback_active: bool) -> usize {
+    let base = whisper_threads();
+    if playback_active {
+        (base / 2).max(1)
+    } else {
+        base
+    }
+}
+
+/// 计算本地 Whisper 实时率 `RTF = 活跃识别耗时 / 音频时长`（不含排队等待，§5.5）。
+pub fn compute_whisper_rtf(active_recognition_ms: u128, audio_duration_ms: u128) -> f64 {
+    if audio_duration_ms == 0 {
+        return 0.0;
+    }
+    active_recognition_ms as f64 / audio_duration_ms as f64
+}
+
 pub async fn run_whisper(
     audio: &Path,
     model: &Path,
@@ -241,6 +261,9 @@ pub async fn run_whisper(
     let json_path = whisper_json_path(audio);
     let _ = std::fs::remove_file(&json_path);
     let bin = resolve(&WHISPER, None)?;
+    let threads = whisper_threads_for_playback(
+        crate::scheduler::ResourceScheduler::global().is_playback_active(),
+    );
     let mut command = Command::new(&bin);
     command
         .kill_on_drop(true)
@@ -250,8 +273,8 @@ pub async fn run_whisper(
         .arg(audio)
         .args(["-oj", "-ojf", "-pp"])
         // whisper-cli 默认只用 4 线程，多核机器大量算力被闲置。
-        // 按机器实际核数放开，转写显著提速（GPU 构建下也能加快非 GPU 部分）。
-        .args(["-t", &whisper_threads().to_string()]);
+        // 非播放态按机器实际核数放开；播放态自动减半让出 CPU 预算。
+        .args(["-t", &threads.to_string()]);
     if let Some(lang) = language {
         command.args(["-l", lang]);
     }
@@ -267,6 +290,153 @@ pub async fn run_whisper(
         )));
     }
     parse_whisper_json(&std::fs::read_to_string(&json_path)?)
+}
+
+/// 本地识别的落盘粒度。一段认完就写进缓存，中断后最多重跑这一段。
+pub const WHISPER_CHUNK_SECS: u64 = 300;
+
+/// 把整段音频切成固定时长再逐段识别。已经认完的段从缓存取回，不重新计算。
+/// 在块边界检查前台播放状态并让出调度，同时记录音频切片耗时、活跃识别耗时与 RTF（§5.5, §6.1）。
+pub async fn run_whisper_resumable<F>(
+    db: &Db,
+    video_id: &str,
+    audio: &Path,
+    model: &Path,
+    language: Option<&str>,
+    mut on_progress: F,
+) -> AppResult<WhisperJson>
+where
+    F: FnMut(usize, usize),
+{
+    validate_whisper_model(model)?;
+    let chunk_dir = audio
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("whisper-chunks");
+    let _ = std::fs::remove_dir_all(&chunk_dir);
+    std::fs::create_dir_all(&chunk_dir)?;
+    let split_started = std::time::Instant::now();
+    let chunks = split_wav_chunks(audio, &chunk_dir, WHISPER_CHUNK_SECS).await?;
+    let split_ms = split_started.elapsed().as_millis();
+    let total = chunks.len().max(1);
+    let cache = crate::pipeline::asr_cache::ChunkCache {
+        db,
+        video_id,
+        params: format!(
+            "whisper|{}|{}|{WHISPER_CHUNK_SECS}",
+            model.file_name().and_then(|name| name.to_str()).unwrap_or("model"),
+            language.unwrap_or("auto")
+        ),
+    };
+    let mut parts = Vec::with_capacity(chunks.len());
+    let mut active_recognition_ms: u128 = 0;
+    let mut active_audio_bytes: usize = 0;
+    let mut cached_chunks: usize = 0;
+
+    for (index, chunk) in chunks.iter().enumerate() {
+        if crate::scheduler::ResourceScheduler::global().is_playback_active() {
+            tokio::task::yield_now().await;
+        }
+        let bytes = tokio::fs::read(chunk).await?;
+        let json = if let Some(cached) = cache.get(&bytes).await {
+            cached_chunks += 1;
+            cached
+        } else {
+            let _whisper_permit = crate::scheduler::ResourceScheduler::global()
+                .acquire_whisper()
+                .await;
+            let infer_started = std::time::Instant::now();
+            let recognized = run_whisper(chunk, model, language).await?;
+            active_recognition_ms += infer_started.elapsed().as_millis();
+            active_audio_bytes += bytes.len().saturating_sub(44);
+            cache.put(&bytes, &recognized).await;
+            recognized
+        };
+        parts.push((index, json));
+        on_progress(index + 1, total);
+    }
+    let _ = std::fs::remove_dir_all(&chunk_dir);
+    // 16kHz 16-bit 单声道 PCM = 32 bytes / ms
+    let active_audio_ms = (active_audio_bytes / 32) as u128;
+    let rtf = compute_whisper_rtf(active_recognition_ms, active_audio_ms);
+    tracing::info!(
+        video_id,
+        split_ms,
+        active_recognition_ms,
+        active_audio_ms,
+        rtf,
+        cached_chunks,
+        total_chunks = total,
+        "local whisper resumable recognition finished"
+    );
+    Ok(merge_whisper_chunks(parts, WHISPER_CHUNK_SECS as i64 * 1000))
+}
+
+async fn split_wav_chunks(wav: &Path, out_dir: &Path, chunk_secs: u64) -> AppResult<Vec<PathBuf>> {
+    let ffmpeg = resolve(&FFMPEG, None)?;
+    let pattern = out_dir.join("chunk_%04d.wav");
+    let status = Command::new(&ffmpeg)
+        .kill_on_drop(true)
+        .args(["-y", "-i"])
+        .arg(wav)
+        .args([
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c",
+            "copy",
+            "-f",
+            "segment",
+            "-segment_time",
+            &chunk_secs.to_string(),
+        ])
+        .arg(&pattern)
+        .status()
+        .await
+        .map_err(|error| AppError::Pipeline(format!("ffmpeg segment spawn: {error}")))?;
+    if !status.success() {
+        return Err(AppError::Pipeline(format!(
+            "ffmpeg segment failed: {status}"
+        )));
+    }
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(out_dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("wav") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        return Err(AppError::Pipeline("音频切片后没有得到任何片段".into()));
+    }
+    Ok(files)
+}
+
+pub(crate) fn merge_whisper_chunks(
+    mut parts: Vec<(usize, WhisperJson)>,
+    chunk_ms: i64,
+) -> WhisperJson {
+    parts.sort_by_key(|(index, _)| *index);
+    let mut merged = Vec::new();
+    for (index, json) in parts {
+        let offset = index as i64 * chunk_ms;
+        for mut segment in json.transcription {
+            segment.offsets.from += offset;
+            segment.offsets.to += offset;
+            for token in &mut segment.tokens {
+                token.offsets.from += offset;
+                token.offsets.to += offset;
+            }
+            merged.push(segment);
+        }
+    }
+    merged.sort_by_key(|segment| segment.offsets.from);
+    WhisperJson {
+        transcription: merged,
+    }
 }
 
 pub async fn store_transcripts(db: &Db, video_id: &str, json: &WhisperJson) -> AppResult<usize> {
@@ -325,6 +495,25 @@ mod tests {
     }
 
     #[test]
+    fn whisper_chunks_keep_their_place_in_the_timeline() {
+        let chunk = |text: &str, from: i64, to: i64| WhisperJson {
+            transcription: vec![WhisperSegment {
+                text: text.into(),
+                offsets: Offsets { from, to },
+                tokens: Vec::new(),
+            }],
+        };
+        let merged = merge_whisper_chunks(
+            vec![(1, chunk("后", 0, 10)), (0, chunk("前", 0, 10))],
+            300_000,
+        );
+        assert_eq!(merged.transcription[0].text, "前");
+        assert_eq!(merged.transcription[0].offsets.from, 0);
+        assert_eq!(merged.transcription[1].text, "后");
+        assert_eq!(merged.transcription[1].offsets.from, 300_000);
+    }
+
+    #[test]
     fn whisper_threads_is_sane_and_beats_default_cap_when_possible() {
         let t = whisper_threads();
         assert!((1..=16).contains(&t));
@@ -336,6 +525,13 @@ mod tests {
         {
             assert!(t >= 4);
         }
+        let active = whisper_threads_for_playback(true);
+        assert!(active >= 1 && active <= t);
+        if t >= 2 {
+            assert_eq!(active, t / 2);
+        }
+        assert!((compute_whisper_rtf(1500, 3000) - 0.5).abs() < 1e-6);
+        assert_eq!(compute_whisper_rtf(1500, 0), 0.0);
     }
 
     #[test]

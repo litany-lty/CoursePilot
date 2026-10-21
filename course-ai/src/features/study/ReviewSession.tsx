@@ -6,6 +6,7 @@ import { Check, CheckCircle2, RotateCcw, X, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/ui/button";
 import { ipc, type DueCard } from "@/lib/ipc";
+import { useReviewSession, type PausedReview } from "@/stores/reviewSession";
 import { formatStudyInterval } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import { MathText } from "@/ui/MathText";
@@ -65,16 +66,21 @@ export function ReviewSession({
   onClose,
   onJump,
   concept,
+  initial,
 }: {
   onClose: () => void;
   onJump: (card: DueCard) => void;
   concept?: { courseId: string; conceptId: string; name: string };
+  /** 从播放器返回：恢复同一张未评分卡及其揭示/选项状态，不重新取牌组。 */
+  initial?: PausedReview | null;
 }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   // 每次打开都是一副新的到期牌组。会话内锁定列表避免卡片位移，重新打开时
   // 则必须重新查库，不能复用上一轮已经评分过的卡。
   const [sessionId] = useState(() => ++reviewSessionSequence);
+  // 恢复快照在挂载时锁定：会话进行中父级清空 store 不应把牌组换回网络查询。
+  const [snapshot] = useState(initial);
   const { data, isLoading, isError, error, refetch, isFetching } = useQuery({
     queryKey: concept
       ? qk.srs.conceptSession(concept.courseId, concept.conceptId, sessionId)
@@ -83,6 +89,8 @@ export function ReviewSession({
       concept
         ? ipc.srs.dueByConcept(concept.courseId, concept.conceptId)
         : ipc.srs.due(SESSION_LIMIT),
+    // 恢复会话时直接使用快照，不再向后端要牌组。
+    enabled: !snapshot,
     // 会话期间锁定这批卡，复习不即时刷新列表（避免卡片在脚下位移）。
     staleTime: Infinity,
     // 关闭后立刻丢弃这副牌；下一次打开必须按最新排期重新取数。
@@ -90,9 +98,12 @@ export function ReviewSession({
     refetchOnWindowFocus: false,
   });
 
-  const [index, setIndex] = useState(0);
-  const [revealed, setRevealed] = useState(false);
-  const [selectedOptions, setSelectedOptions] = useState<string[]>([]);
+  const [index, setIndex] = useState(initial?.index ?? 0);
+  const [revealed, setRevealed] = useState(initial?.revealed ?? false);
+  const [selectedOptions, setSelectedOptions] = useState<string[]>(
+    initial?.selectedOptions ?? [],
+  );  const pauseSession = useReviewSession((s) => s.pause);
+  const clearPausedSession = useReviewSession((s) => s.clear);
   const exitButtonRef = useRef<HTMLButtonElement>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(
     typeof document !== "undefined" &&
@@ -100,12 +111,15 @@ export function ReviewSession({
       ? document.activeElement
       : null,
   );
-  const selectedOptionsRef = useRef<string[]>([]);
+  const selectedOptionsRef = useRef<string[]>(snapshot?.selectedOptions ?? []);
   const gradingRef = useRef(false);
-  const cards = data ?? [];
+  const cards = snapshot?.cards ?? data ?? [];
   const card: DueCard | undefined = cards[index];
   const choiceData = getChoiceData(card);
-  const done = !isLoading && !isError && index >= cards.length;
+  const loading = !snapshot && isLoading;
+  const done = !loading && !isError && index >= cards.length;
+  // 恢复会话时首帧不应把已揭示状态重置掉；只有真正切换到另一张卡才清空。
+  const lastCardIdRef = useRef(card?.id);
 
   const review = useMutation({
     mutationFn: ({ cardId, rating }: { cardId: string; rating: number }) =>
@@ -154,6 +168,9 @@ export function ReviewSession({
   }
 
   useEffect(() => {
+    const id = card?.id;
+    if (lastCardIdRef.current === id) return;
+    lastCardIdRef.current = id;
     selectedOptionsRef.current = [];
     setSelectedOptions([]);
     setRevealed(false);
@@ -161,8 +178,29 @@ export function ReviewSession({
 
   // 会话结束刷新待复习计数（仪表盘据此更新）。
   useEffect(() => {
-    if (done) queryClient.invalidateQueries({ queryKey: qk.srs.countDue() });
-  }, [done, queryClient]);
+    if (!done) return;
+    queryClient.invalidateQueries({ queryKey: qk.srs.countDue() });
+    // 完成即清空暂停快照；下次打开按最新排期重新取数。
+    clearPausedSession();
+  }, [done, queryClient, clearPausedSession]);
+
+  /** 显式退出（X、Esc、完成）：结束本轮并清理暂停快照。 */
+  function closeSession() {
+    clearPausedSession();
+    onClose();
+  }
+
+  /** 回看出处 = 临时离开：保存当前未评分卡现场，返回时恢复同一张卡。 */
+  function jumpToSource(target: DueCard) {
+    pauseSession({
+      concept,
+      cards,
+      index,
+      revealed,
+      selectedOptions: selectedOptionsRef.current,
+    });
+    onJump(target);
+  }
 
   // 键盘：有选项时 A–Z 选答案，空格/回车翻面；翻面后 1–4 打分。
   // Esc 和焦点约束交给 Dialog，避免全局监听与模态关闭重复触发。
@@ -197,7 +235,7 @@ export function ReviewSession({
     <Dialog.Root
       open
       onOpenChange={(open) => {
-        if (!open && !review.isPending) onClose();
+        if (!open && !review.isPending) closeSession();
       }}
     >
       <Dialog.Portal>
@@ -243,7 +281,7 @@ export function ReviewSession({
           ref={exitButtonRef}
           type="button"
           aria-label={t("review.exit")}
-          onClick={onClose}
+          onClick={closeSession}
           disabled={review.isPending}
           className="ca-icon-btn ca-touch-44"
         >
@@ -254,7 +292,7 @@ export function ReviewSession({
       <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
         <div className="mx-auto flex min-h-full w-full max-w-xl items-center">
           <div className="w-full">
-          {isLoading ? (
+          {loading ? (
             <p className="text-center text-sm text-[var(--text-faint)]">{t("review.loading")}</p>
           ) : isError ? (
             <div className="text-center">
@@ -281,7 +319,7 @@ export function ReviewSession({
               </div>
               <Button
                 variant="primary"
-                onClick={onClose}
+                onClick={closeSession}
                 className="ca-touch-44 mt-4"
               >
                 {t("review.done")}
@@ -400,7 +438,7 @@ export function ReviewSession({
                     </div>
                     {card.source_ms != null && card.video_id && (
                       <button
-                        onClick={() => onJump(card)}
+                        onClick={() => jumpToSource(card)}
                         disabled={review.isPending}
                         className="ca-touch-44 mt-3 inline-flex items-center gap-1 text-xs text-primary hover:underline disabled:cursor-not-allowed disabled:opacity-50"
                       >

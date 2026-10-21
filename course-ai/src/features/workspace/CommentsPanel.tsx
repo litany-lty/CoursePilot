@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { qk } from "@/lib/queryKeys";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronUp, ThumbsUp } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { ErrorNote } from "@/ui/ErrorNote";
@@ -182,6 +182,19 @@ function ReplyItem({
 
 export function CommentsPanel({ videoId }: { videoId: string }) {
   const { t } = useTranslation();
+  const qc = useQueryClient();
+  // 从缓存里的视频列表识别当前视频来源（local vs bilibili），不额外发 IPC 请求。
+  const sourceType = useMemo(() => {
+    const cachedLists = qc.getQueriesData<Array<{ id: string; source_type?: string }>>({
+      queryKey: qk.videos.all(),
+    });
+    for (const [, list] of cachedLists) {
+      const found = Array.isArray(list) ? list.find((item) => item.id === videoId) : undefined;
+      if (found?.source_type) return found.source_type;
+    }
+    return null;
+  }, [qc, videoId]);
+  const isLocalSource = sourceType === "local";
   const { data, isPending, error } = useQuery({
     queryKey: qk.comments(videoId),
     queryFn: () => ipc.danmaku.comments(videoId),
@@ -228,15 +241,22 @@ export function CommentsPanel({ videoId }: { videoId: string }) {
             <TextSkeleton lines={3} />
             <TextSkeleton lines={2} />
             <TextSkeleton lines={4} />
-            <p role="status" className="text-center text-xs text-[var(--text-faint)]">
-              {t("commentsPanel.loading")}
-            </p>
+            <div role="status" className="space-y-1 text-center">
+              <p className="text-xs font-medium text-[var(--text-muted)]">
+                {t("commentsPanel.loadingInitial")}
+              </p>
+              {!isLocalSource && (
+                <p className="text-xs text-[var(--text-faint)]">
+                  {t("commentsPanel.loading")}
+                </p>
+              )}
+            </div>
           </div>
         ) : error ? (
           <ErrorNote error={error} />
         ) : comments.length === 0 ? (
           <p role="status" className="py-6 text-center text-xs leading-relaxed text-[var(--text-faint)]">
-            {t("commentsPanel.empty")}
+            {isLocalSource ? t("commentsPanel.emptyLocal") : t("commentsPanel.empty")}
           </p>
         ) : (
           <>

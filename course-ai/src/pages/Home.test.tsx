@@ -10,6 +10,7 @@ import { readVideoResumeState, writeVideoResumeState } from "@/lib/resumeState";
 import { displayTitle } from "@/lib/videoTitle";
 import { useJobs } from "@/stores/jobs";
 import { useAssistantUi } from "@/stores/assistant";
+import { useReviewSession } from "@/stores/reviewSession";
 
 const { mockIpc, confirmMock } = vi.hoisted(() => ({
   confirmMock: vi.fn(),
@@ -135,6 +136,7 @@ async function renderHome() {
 describe("Home", () => {
   beforeEach(() => {
     localStorage.clear();
+    useReviewSession.getState().clear();
     document.documentElement.removeAttribute("data-theme");
     // 本文件只测 Home 自身布局；助手停靠让位是集成测试的事，这里固定浮动态。
     useAssistantUi.setState({ open: false, side: "right", width: 380 });
@@ -165,7 +167,7 @@ describe("Home", () => {
 
     expect(container.firstElementChild).toHaveAttribute("data-theme", "light");
     expect(screen.getByRole("button", { name: "切换到夜晚模式" })).toBeInTheDocument();
-    expect(screen.queryByText("course-ai")).not.toBeInTheDocument();
+    expect(screen.queryByText("quick-learning")).not.toBeInTheDocument();
   });
 
   it("toggles to dark theme and stores the selection", async () => {
@@ -179,12 +181,12 @@ describe("Home", () => {
       expect(container.firstElementChild).toHaveAttribute("data-theme", "dark");
     });
     expect(document.documentElement).toHaveAttribute("data-theme", "dark");
-    expect(localStorage.getItem("course-ai-theme")).toBe("dark");
+    expect(localStorage.getItem("quick-learning-theme")).toBe("dark");
     expect(screen.getByRole("button", { name: "切换到白天模式" })).toBeInTheDocument();
   });
 
   it("initializes from a saved light theme", async () => {
-    localStorage.setItem("course-ai-theme", "light");
+    localStorage.setItem("quick-learning-theme", "light");
 
     const { container } = await renderHome();
 
@@ -192,27 +194,19 @@ describe("Home", () => {
     expect(screen.getByRole("button", { name: "切换到夜晚模式" })).toBeInTheDocument();
   });
 
-  it("applies the chosen accent color as a CSS var on the app root", async () => {
-    // .ca-app 在 CSS 里本地定义了 --accent，必须把强调色写成 .ca-app 的内联 style 才生效。
-    localStorage.setItem("course-ai-accent", "green");
+  it("applies the fixed semantic palette and ignores legacy accent keys in localStorage", async () => {
+    localStorage.setItem("quick-learning-theme", "light");
+    localStorage.setItem("quick-learning-accent", "green");
+    localStorage.setItem("quick-learning-custom-accent", "#123456");
 
     const { container } = await renderHome();
     const root = container.firstElementChild as HTMLElement;
 
-    expect(root.style.getPropertyValue("--accent")).toBe("#34a853");
-    // Tailwind primary 系列也应跟随强调色。
-    expect(root.style.getPropertyValue("--color-primary")).toBe("#34a853");
-  });
-
-  it("applies the user's custom accent color as a CSS var on the app root", async () => {
-    localStorage.setItem("course-ai-accent", "custom");
-    localStorage.setItem("course-ai-custom-accent", "#123456");
-
-    const { container } = await renderHome();
-    const root = container.firstElementChild as HTMLElement;
-
-    expect(root.style.getPropertyValue("--accent")).toBe("#123456");
-    expect(root.style.getPropertyValue("--color-primary")).toBe("#123456");
+    expect(root.style.getPropertyValue("--accent")).toBe("#1f3a3d");
+    expect(root.style.getPropertyValue("--color-primary")).toBe("#1f3a3d");
+    // 旧键原样保留，不主动删除（兼容回退）。
+    expect(localStorage.getItem("quick-learning-accent")).toBe("green");
+    expect(localStorage.getItem("quick-learning-custom-accent")).toBe("#123456");
   });
 
   it("shows the faithful course-library homepage after selecting a course", async () => {
@@ -227,7 +221,7 @@ describe("Home", () => {
     expect(screen.getByRole("button", { name: "导入" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "网格视图" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "列表视图" })).toBeInTheDocument();
-    expect(screen.getByText("待处理")).toBeInTheDocument();
+    expect(screen.getByText("未预处理")).toBeInTheDocument();
     expect(screen.getAllByText("01:45:18").length).toBeGreaterThan(0);
   });
 
@@ -315,7 +309,7 @@ describe("Home", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
 
     expect(screen.getByRole("button", { name: "返回课程库" })).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "学习工作台" })).toBeInTheDocument();
@@ -338,10 +332,10 @@ describe("Home", () => {
         return 1;
       });
     try {
-      localStorage.setItem("course-ai-study-panel-width", "480");
+      localStorage.setItem("quick-learning-study-panel-width", "480");
       await renderHome();
       fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
-      fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+      fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
       const separator = screen.getByRole("separator", {
         name: "调整学习资料宽度",
       });
@@ -360,7 +354,7 @@ describe("Home", () => {
       // 松手：撤掉内联覆盖，宽度交还给稳态的 CSS 变量。
       expect(wb.style.gridTemplateColumns).toBe("");
       expect(wb.style.getPropertyValue("--study-panel-width")).toBe("580px");
-      expect(localStorage.getItem("course-ai-study-panel-width")).toBe("580");
+      expect(localStorage.getItem("quick-learning-study-panel-width")).toBe("580");
     } finally {
       rafSpy.mockRestore();
     }
@@ -370,7 +364,7 @@ describe("Home", () => {
     // 回归：Number(null) === 0 是有限数，曾被夹成下限 360，导致本意的默认 480 不可达。
     await renderHome();
     fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
 
     const separator = screen.getByRole("separator", {
       name: "调整学习资料宽度",
@@ -382,7 +376,7 @@ describe("Home", () => {
   it("supports keyboard resizing and exposes the current panel width", async () => {
     await renderHome();
     fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
 
     const separator = screen.getByRole("separator", {
       name: "调整学习资料宽度",
@@ -395,7 +389,7 @@ describe("Home", () => {
 
     fireEvent.keyDown(separator, { key: "ArrowLeft" });
     expect(separator).toHaveAttribute("aria-valuenow", "504");
-    expect(localStorage.getItem("course-ai-study-panel-width")).toBe("504");
+    expect(localStorage.getItem("quick-learning-study-panel-width")).toBe("504");
 
     fireEvent.keyDown(separator, { key: "ArrowRight", shiftKey: true });
     expect(separator).toHaveAttribute("aria-valuenow", "432");
@@ -418,7 +412,7 @@ describe("Home", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
     // 打开视频会记录「该课程最近打开的视频」……
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
     await screen.findByRole("region", { name: "学习工作台" });
     fireEvent.click(screen.getByRole("button", { name: "返回课程库" }));
 
@@ -434,7 +428,7 @@ describe("Home", () => {
   it("hides the continue banner when the last video was watched through", async () => {
     localStorage.setItem(posKey(video.id), "3600");
     localStorage.setItem(durKey(video.id), "3600");
-    localStorage.setItem(`course-ai-last-video:${course.id}`, video.id);
+    localStorage.setItem(`quick-learning-last-video:${course.id}`, video.id);
 
     await renderHome();
 
@@ -522,7 +516,7 @@ describe("Home", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
 
     expect(screen.getByLabelText("学习工作台响应布局")).toHaveStyle({
       "--study-panel-width": "620px",
@@ -533,7 +527,7 @@ describe("Home", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
 
     const workbench = screen.getByLabelText("学习工作台响应布局");
     fireEvent.click(screen.getByRole("button", { name: "收起学习资料面板" }));
@@ -553,7 +547,7 @@ describe("Home", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
 
     expect(screen.getByLabelText("学习工作台响应布局")).toHaveAttribute(
       "data-panel-collapsed",
@@ -565,7 +559,7 @@ describe("Home", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
 
     expect(screen.getByRole("navigation", { name: "工具栏" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "返回课程库" })).toBeInTheDocument();
@@ -573,11 +567,61 @@ describe("Home", () => {
     expect(screen.getByLabelText("学习资料面板")).toBeInTheDocument();
   });
 
+  it("switches episodes from the workbench episode list below the player", async () => {
+    const second: Video = {
+      ...video,
+      id: "video-2",
+      title: "02.第二节.mp4",
+      order_index: 1,
+    };
+    mockIpc.videos.list.mockResolvedValue([video, second]);
+    await renderHome();
+
+    fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }),
+    );
+
+    // 顶栏下拉「选集」按钮已移除，保留播放器下方的选集区域直接切换
+    expect(screen.queryByRole("button", { name: "选集" })).not.toBeInTheDocument();
+    const episodeList = screen.getByLabelText("课程视频");
+    expect(
+      within(episodeList).getByRole("button", { name: /底层逻辑/ }),
+    ).toHaveAttribute("aria-current", "true");
+
+    fireEvent.click(within(episodeList).getByRole("button", { name: /第二节/ }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("heading", { name: displayTitle(second.title) }),
+      ).toBeInTheDocument(),
+    );
+  });
+
+  it("keeps a return-to-review entry in the workbench while a review session is paused", async () => {
+    useReviewSession.getState().pause({
+      cards: [],
+      index: 0,
+      revealed: false,
+      selectedOptions: [],
+    });
+    await renderHome();
+
+    fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "返回复习" }));
+
+    expect(await screen.findByRole("dialog", { name: "复习" })).toBeInTheDocument();
+    expect(screen.getByText("今天没有待复习的卡片")).toBeInTheDocument();
+  });
+
   it("collapses and expands the study panel from the workbench", async () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
 
     const wb = screen.getByLabelText("学习工作台响应布局");
     expect(wb).not.toHaveAttribute("data-panel-collapsed");
@@ -599,10 +643,10 @@ describe("Home", () => {
     const app = container.firstElementChild as HTMLElement;
     // 课程库默认展开
     expect(app).toHaveAttribute("data-sidebar", "expanded");
-    expect(screen.getByRole("complementary", { name: "课程侧栏" })).toBeInTheDocument();
+    expect(screen.getByRole("complementary", { name: "主导航侧栏" })).toBeInTheDocument();
 
     fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
     // 工作台默认折叠:图标栏 + 返回按钮
     expect(app).toHaveAttribute("data-sidebar", "collapsed");
     expect(screen.getByRole("navigation", { name: "工具栏" })).toBeInTheDocument();
@@ -611,7 +655,7 @@ describe("Home", () => {
     fireEvent.click(screen.getByRole("button", { name: "展开侧栏" }));
     expect(app).toHaveAttribute("data-sidebar", "expanded");
     expect(
-      JSON.parse(localStorage.getItem("course-ai-sidebar-collapsed") as string),
+      JSON.parse(localStorage.getItem("quick-learning-sidebar-collapsed") as string),
     ).toEqual({ library: false, workbench: false });
 
     // 回课程库仍展开(分视图记忆互不影响)
@@ -619,25 +663,26 @@ describe("Home", () => {
     expect(app).toHaveAttribute("data-sidebar", "expanded");
   });
 
-  it("dedupes global actions: settings/dashboard live only in the rail, not the sidebar", async () => {
+  it("unifies global actions in the expanded sidebar instead of a second rail", async () => {
     await renderHome();
-    const sidebar = await screen.findByRole("complementary", { name: "课程侧栏" });
-    // 全局动作只出现在常驻 rail，侧栏里去重
-    expect(within(sidebar).queryByRole("button", { name: "设置" })).not.toBeInTheDocument();
-    expect(within(sidebar).queryByRole("button", { name: "学习面板" })).not.toBeInTheDocument();
+    const sidebar = await screen.findByRole("complementary", { name: "主导航侧栏" });
+    expect(within(sidebar).getByRole("button", { name: "设置" })).toBeInTheDocument();
+    expect(within(sidebar).getByRole("button", { name: "学习" })).toBeInTheDocument();
+    expect(within(sidebar).getByRole("button", { name: "任务" })).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "工具栏" })).not.toBeInTheDocument();
     expect(screen.getAllByRole("button", { name: "设置" })).toHaveLength(1);
   });
 
   it("workbench expanded sidebar lists the course videos inline", async () => {
     localStorage.setItem(
-      "course-ai-sidebar-collapsed",
+      "quick-learning-sidebar-collapsed",
       JSON.stringify({ library: false, workbench: false }),
     );
     await renderHome();
     fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
 
-    const sidebar = screen.getByRole("complementary", { name: "课程侧栏" });
+    const sidebar = screen.getByRole("complementary", { name: "主导航侧栏" });
     expect(
       within(sidebar).getByRole("button", { name: /底层逻辑/ }),
     ).toHaveAttribute("aria-current", "page");
@@ -660,12 +705,14 @@ describe("Home", () => {
     await renderHome();
 
     await waitFor(() => expect(mockIpc.pipeline.jobs).toHaveBeenCalledWith(video.id));
-    fireEvent.click(within(screen.getByRole("navigation", { name: "工具栏" })).getByRole("button", { name: "处理队列" }));
+    fireEvent.click(within(screen.getByRole("navigation", { name: "侧栏导航" })).getByRole("button", { name: "任务" }));
 
-    const queuePage = screen.getByLabelText("处理队列页面");
+    const queuePage = screen.getByLabelText("任务页面");
     expect(within(queuePage).getByText(displayTitle(video.title))).toBeInTheDocument();
     expect(within(queuePage).getByText("恢复中的识别任务")).toBeInTheDocument();
-    expect(within(queuePage).getByText("35%")).toBeInTheDocument();
+    expect(
+      within(queuePage).getByRole("progressbar", { name: /处理进度/ }),
+    ).toHaveAttribute("aria-valuetext", expect.stringContaining("恢复中的识别任务"));
   });
 
   it("shows a retryable queue load error instead of an empty queue", async () => {
@@ -674,8 +721,8 @@ describe("Home", () => {
       .mockResolvedValueOnce([]);
     await renderHome();
 
-    fireEvent.click(within(screen.getByRole("navigation", { name: "工具栏" })).getByRole("button", { name: "处理队列" }));
-    const queuePage = screen.getByLabelText("处理队列页面");
+    fireEvent.click(within(screen.getByRole("navigation", { name: "侧栏导航" })).getByRole("button", { name: "任务" }));
+    const queuePage = screen.getByLabelText("任务页面");
 
     expect(await within(queuePage).findByRole("alert")).toHaveTextContent(
       "processing queue unavailable",
@@ -695,12 +742,13 @@ describe("Home", () => {
 
   it("routes desktop sidebar navigation through the registered settings exit guard", async () => {
     await renderHome();
-    const rail = await screen.findByRole("navigation", { name: "工具栏" });
+    const nav = await screen.findByRole("navigation", { name: "侧栏导航" });
+    const sidebar = await screen.findByRole("complementary", { name: "主导航侧栏" });
 
-    fireEvent.click(within(rail).getByRole("button", { name: "设置" }));
+    fireEvent.click(within(sidebar).getByRole("button", { name: "设置" }));
     expect(screen.getByText("设置面板")).toBeInTheDocument();
 
-    fireEvent.click(within(rail).getByRole("button", { name: "学习面板" }));
+    fireEvent.click(within(nav).getByRole("button", { name: "学习" }));
 
     expect(settingsExitRequestMock).toHaveBeenCalledOnce();
     expect(screen.getByText("设置面板")).toBeInTheDocument();
@@ -714,9 +762,8 @@ describe("Home", () => {
 
   it("guards course selection while settings has an unresolved draft", async () => {
     await renderHome();
-    const rail = await screen.findByRole("navigation", { name: "工具栏" });
-    const sidebar = await screen.findByRole("complementary", { name: "课程侧栏" });
-    fireEvent.click(within(rail).getByRole("button", { name: "设置" }));
+    const sidebar = await screen.findByRole("complementary", { name: "主导航侧栏" });
+    fireEvent.click(within(sidebar).getByRole("button", { name: "设置" }));
 
     fireEvent.click(within(sidebar).getByRole("button", { name: /^申论课程/ }));
 
@@ -748,8 +795,8 @@ describe("Home", () => {
     await renderHome();
 
     await waitFor(() => expect(mockIpc.pipeline.jobs).toHaveBeenCalledWith(video.id));
-    fireEvent.click(within(screen.getByRole("navigation", { name: "工具栏" })).getByRole("button", { name: "处理队列" }));
-    const queuePage = screen.getByLabelText("处理队列页面");
+    fireEvent.click(within(screen.getByRole("navigation", { name: "侧栏导航" })).getByRole("button", { name: "任务" }));
+    const queuePage = screen.getByLabelText("任务页面");
 
     expect(await within(queuePage).findByText("任务进度读取失败")).toBeInTheDocument();
     expect(within(queuePage).getByRole("alert")).toHaveTextContent(
@@ -777,12 +824,12 @@ describe("Home", () => {
     expect(screen.getByRole("menuitem", { name: "修改标题" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: "删除" })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("menuitem", { name: "开始处理" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "预处理" }));
     await waitFor(() => expect(mockIpc.pipeline.process).toHaveBeenCalledWith(video.id));
 
-    fireEvent.click(within(screen.getByRole("navigation", { name: "工具栏" })).getByRole("button", { name: "处理队列" }));
+    fireEvent.click(within(screen.getByRole("navigation", { name: "侧栏导航" })).getByRole("button", { name: "任务" }));
     expect(
-      within(screen.getByLabelText("处理队列页面")).getByText(displayTitle(video.title)),
+      within(screen.getByLabelText("任务页面")).getByText(displayTitle(video.title)),
     ).toBeInTheDocument();
   });
 
@@ -791,13 +838,13 @@ describe("Home", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
     fireEvent.click(await screen.findByRole("button", { name: /视频操作/ }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "开始处理" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "预处理" }));
     await waitFor(() => expect(mockIpc.pipeline.process).toHaveBeenCalledWith(video.id));
 
     fireEvent.click(await screen.findByRole("button", { name: /^数学课程/ }));
-    fireEvent.click(within(screen.getByRole("navigation", { name: "工具栏" })).getByRole("button", { name: "处理队列" }));
+    fireEvent.click(within(screen.getByRole("navigation", { name: "侧栏导航" })).getByRole("button", { name: "任务" }));
 
-    const queuePage = screen.getByLabelText("处理队列页面");
+    const queuePage = screen.getByLabelText("任务页面");
     const queuedTitle = within(queuePage).getByText(displayTitle(video.title));
     expect(queuedTitle).toBeInTheDocument();
 
@@ -815,16 +862,16 @@ describe("Home", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
     fireEvent.click(await screen.findByRole("button", { name: /视频操作/ }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "开始处理" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "预处理" }));
     await waitFor(() => expect(mockIpc.pipeline.process).toHaveBeenCalledWith(video.id));
 
     fireEvent.click(
-      within(screen.getByRole("navigation", { name: "工具栏" })).getByRole("button", {
-        name: "处理队列",
+      within(screen.getByRole("navigation", { name: "侧栏导航" })).getByRole("button", {
+        name: "任务",
       }),
     );
 
-    const queuePage = screen.getByLabelText("处理队列页面");
+    const queuePage = screen.getByLabelText("任务页面");
     const queueTitle = within(queuePage).getByText(displayTitle(video.title));
     const queueList = queueTitle.closest(".flex-col");
 
@@ -838,7 +885,7 @@ describe("Home", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
     fireEvent.click(await screen.findByRole("button", { name: /视频操作/ }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "开始处理" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "预处理" }));
     await waitFor(() => expect(mockIpc.pipeline.process).toHaveBeenCalledWith(video.id));
 
     act(() => {
@@ -853,13 +900,15 @@ describe("Home", () => {
     });
 
     fireEvent.click(
-      within(screen.getByRole("navigation", { name: "工具栏" })).getByRole("button", {
-        name: "处理队列",
+      within(screen.getByRole("navigation", { name: "侧栏导航" })).getByRole("button", {
+        name: "任务",
       }),
     );
 
     expect(screen.getByText("识别音频中")).toBeInTheDocument();
-    expect(screen.getByText("42%")).toBeInTheDocument();
+    expect(
+      screen.getByRole("progressbar", { name: /处理进度/ }),
+    ).toHaveAttribute("aria-valuetext", expect.stringContaining("识别音频中"));
   });
 
   it("refreshes has_transcript once when ASR finishes without LLM follow-ups", async () => {
@@ -1041,7 +1090,7 @@ describe("Home", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
     fireEvent.click(await screen.findByRole("button", { name: /视频操作/ }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "开始处理" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "预处理" }));
     await waitFor(() => expect(mockIpc.pipeline.process).toHaveBeenCalledWith(video.id));
 
     const fullError =
@@ -1058,8 +1107,8 @@ describe("Home", () => {
     });
 
     fireEvent.click(
-      within(screen.getByRole("navigation", { name: "工具栏" })).getByRole("button", {
-        name: "处理队列",
+      within(screen.getByRole("navigation", { name: "侧栏导航" })).getByRole("button", {
+        name: "任务",
       }),
     );
 
@@ -1234,6 +1283,8 @@ describe("Home", () => {
     fireEvent.click(await screen.findByRole("button", { name: /^申论课程/ }));
 
     expect(await screen.findByLabelText("视频操作")).toHaveClass("top-3", "right-3");
-    expect(screen.getByTestId("video-status-badge")).not.toHaveClass("absolute", "right-3");
+    const badge = screen.getByText("未预处理");
+    expect(badge).toHaveClass("ca-preprocess-status");
+    expect(badge).not.toHaveClass("absolute", "right-3");
   });
 });

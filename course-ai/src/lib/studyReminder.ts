@@ -1,7 +1,7 @@
 // 学习提醒的偏好与去重状态（localStorage）+ 纯决策函数。默认关闭（opt-in）。
 
-const ENABLED_KEY = "course-ai-reminder-enabled";
-const LAST_DAY_KEY = "course-ai-reminder-last-day";
+const ENABLED_KEY = "quick-learning-reminder-enabled";
+const LAST_DAY_KEY = "quick-learning-reminder-last-day";
 
 export function readReminderEnabled(): boolean {
   try {

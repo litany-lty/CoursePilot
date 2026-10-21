@@ -140,6 +140,47 @@ describe("动效的实现约束", () => {
   });
 });
 
+describe("设计令牌的三级圆角与动效节奏", () => {
+  it("控件 8、菜单/小面板 12、内容容器 16", () => {
+    expect(css).toMatch(/--radius-sm:\s*6px/);
+    expect(css).toMatch(/--radius-md:\s*8px/);
+    expect(css).toMatch(/--radius-lg:\s*12px/);
+    expect(css).toMatch(/--radius-xl:\s*16px/);
+    expect(css).toMatch(/--r-sm:\s*8px/);
+    expect(css).toMatch(/--r-md:\s*12px/);
+    expect(css).toMatch(/--r-lg:\s*16px/);
+  });
+
+  it("操作反馈 120—180ms，面板 180—240ms", () => {
+    const seconds = (name: string) => {
+      const value = css.match(new RegExp(`--${name}:\\s*([0-9.]+)s`))?.[1];
+      expect(value, `missing --${name}`).toBeDefined();
+      return Number(value);
+    };
+    expect(seconds("dur-fast")).toBeGreaterThanOrEqual(0.12);
+    expect(seconds("dur-fast")).toBeLessThanOrEqual(0.18);
+    expect(seconds("dur")).toBeGreaterThanOrEqual(0.18);
+    expect(seconds("dur")).toBeLessThanOrEqual(0.24);
+    expect(seconds("dur-slow")).toBeGreaterThanOrEqual(0.18);
+    expect(seconds("dur-slow")).toBeLessThanOrEqual(0.24);
+  });
+});
+
+describe("降低透明度偏好", () => {
+  it("表面回退为实色，并关闭背景模糊", () => {
+    const block =
+      css.match(
+        /@media\s*\(prefers-reduced-transparency:\s*reduce\)\s*\{[\s\S]*?\n\}\n/m,
+      )?.[0] ?? "";
+    expect(block).toMatch(/--surface-card:\s*#ffffff/);
+    expect(block).toMatch(/--surface-input:\s*#fcfcfd/);
+    expect(block).toMatch(/backdrop-filter:\s*none\s*!important/);
+    const dark = block.match(/\[data-theme="dark"\][\s\S]*$/)?.[0] ?? "";
+    expect(dark).toMatch(/--surface-card:\s*#161b22/);
+    expect(dark).toMatch(/--surface-card-hover:\s*#1e242c/);
+  });
+});
+
 describe("窄屏 shell 的响应式约束", () => {
   it("wide 触控平板竖屏仍使用单列、底栏预留和稳定的叠放工作台", () => {
     const shell =
@@ -248,4 +289,16 @@ describe("阴影与过渡的写法约束", () => {
 
     expect(offenders.map((file) => file.replace(resolve("src"), ""))).toEqual([]);
   });
+
+  it("播放器祖先与学习面板列不声明 backdrop-filter / transform，避免把全屏视频与划选浮层（position: fixed）困在分栏内", () => {
+    for (const selector of [".ca-wb", ".ca-player-col", ".ca-stage-wrap", ".ca-stage", ".ca-panel-col"]) {
+      const escaped = selector.replace(".", "\\.");
+      const block = css.match(new RegExp(`^${escaped}\\s*\\{[\\s\\S]*?\\n\\}`, "m"))?.[0] ?? "";
+      expect(block, `${selector} block should exist`).not.toBe("");
+      expect(block).not.toMatch(/\bbackdrop-filter\s*:/);
+      expect(block).not.toMatch(/\btransform\s*:/);
+      expect(block).not.toMatch(/\bfilter\s*:/);
+    }
+  });
 });
+

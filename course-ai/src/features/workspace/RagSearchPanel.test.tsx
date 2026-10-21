@@ -665,6 +665,38 @@ describe("RagSearchPanel", () => {
     );
   });
 
+  it("search mode: asks the assistant about a specific result", async () => {
+    mockIpc.ai.searchTranscript.mockResolvedValue([
+      {
+        index: 1,
+        text: "贝叶斯定理",
+        start_ms: 30_000,
+        end_ms: 45_000,
+      },
+    ]);
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <div data-theme="light">
+          <RagSearchPanel videoId="video-1" mode="search" />
+        </div>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.change(screen.getByLabelText("搜索文稿内容"), {
+      target: { value: "贝叶斯" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "搜索" }));
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "就这条结果问 AI" }),
+    );
+    expect(useInlineAsk.getState().pending).toEqual({
+      text: "贝叶斯定理",
+      startMs: 30_000,
+    });
+  });
+
   it("search mode: a slide hit shows its page thumbnail and jumps to that page", async () => {
     mockIpc.slides.image.mockResolvedValue(new ArrayBuffer(1));
     mockIpc.ai.searchTranscript.mockResolvedValue([

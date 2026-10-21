@@ -18,16 +18,16 @@ describe("timestampPrefs store", () => {
   it("toggle flips the flag and persists it to localStorage", () => {
     useTimestampPrefs.getState().toggle();
     expect(useTimestampPrefs.getState().showTimestamps).toBe(false);
-    expect(localStorage.getItem("course-ai-show-timestamps")).toBe("0");
+    expect(localStorage.getItem("quick-learning-show-timestamps")).toBe("0");
 
     useTimestampPrefs.getState().toggle();
     expect(useTimestampPrefs.getState().showTimestamps).toBe(true);
-    expect(localStorage.getItem("course-ai-show-timestamps")).toBe("1");
+    expect(localStorage.getItem("quick-learning-show-timestamps")).toBe("1");
   });
 
   it("setShow writes the explicit value", () => {
     useTimestampPrefs.getState().setShow(false);
     expect(useTimestampPrefs.getState().showTimestamps).toBe(false);
-    expect(localStorage.getItem("course-ai-show-timestamps")).toBe("0");
+    expect(localStorage.getItem("quick-learning-show-timestamps")).toBe("0");
   });
 });

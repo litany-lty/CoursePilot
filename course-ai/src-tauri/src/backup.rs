@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 pub const STARTUP_SNAPSHOT_LIMIT: usize = 7;
 const STARTUP_SNAPSHOT_PREFIX: &str = "courseai-startup-";
-const MANUAL_BACKUP_PREFIX: &str = "CoursePilot-backup-";
+const MANUAL_BACKUP_PREFIX: &str = "快学-backup-";
 const INTERNAL_MANUAL_BACKUP_LIMIT: usize = 3;
 const RESTORE_SNAPSHOT_PREFIX: &str = "courseai-pre-restore-";
 const RESTORE_SNAPSHOT_LIMIT: usize = 3;

@@ -9,7 +9,7 @@ describe("BottomTabBar", () => {
     render(<BottomTabBar active="courses" onSelect={() => undefined} />);
     expect(screen.getByRole("button", { name: "课程" })).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("button", { name: "学习" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "队列" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "任务" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "设置" })).toBeInTheDocument();
   });
 

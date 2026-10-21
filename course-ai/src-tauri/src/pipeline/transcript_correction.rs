@@ -14,20 +14,18 @@ use std::sync::Arc;
 // 一批四十段的 patch 离任何现代模型的上限都还很远；而 id 串位那半条仍然成立，
 // 靠的是解析时的逐条校验（越界跳过、重复只取首次），错了会漏改而不会改错人。
 // 于是取 40：往返次数减半，风险仍由校验兜住。再往上就要先有真实数据支撑了。
-const CORRECTION_BATCH_SIZE: usize = 40;
-// 默认并发批数；可被设置 asr_correction_concurrency 覆盖。批之间相互独立，
-// 并发跑可大幅缩短长视频的纠错耗时。DeepSeek 等高并发模型可调到很大
-// （flash 2500 / pro 500）；普通端点保守些以免触发限流。
-const DEFAULT_CORRECTION_CONCURRENCY: usize = 8;
+const CORRECTION_BATCH_SIZE: usize = 30;
+// 默认并发批数；受全局后台 LLM 配额（3）与全局在途上限（4）约束，避免占满云端连接与触发 429。
+const DEFAULT_CORRECTION_CONCURRENCY: usize = crate::scheduler::MAX_LLM_BACKGROUND_IN_FLIGHT;
 
-/// 读取 AI 纠错并发数设置，限制在 1..=2500（实际有效值还受批数量上限约束）。
+/// 读取 AI 纠错并发数设置，限制在 1..=MAX_LLM_GLOBAL_IN_FLIGHT（实际在途请求还受全局调度器信号量约束）。
 async fn correction_concurrency(db: &Db) -> usize {
     crate::commands::settings::get_setting(db, "asr_correction_concurrency")
         .await
         .ok()
         .flatten()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .map(|n| n.clamp(1, 2500))
+        .map(|n| n.clamp(1, crate::scheduler::MAX_LLM_GLOBAL_IN_FLIGHT))
         .unwrap_or(DEFAULT_CORRECTION_CONCURRENCY)
 }
 
@@ -63,11 +61,19 @@ fn build_batch_request_json(batch: &[CorrectionSegment]) -> AppResult<String> {
 //
 // 局部替换：只回被改的那一小截。一段四十字的话里认错两个字，原来要把整段四十字
 // 重新写回来，现在只付那两个字加上下文的钱——输出是这条链路上最贵的部分。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DoubtSegment {
+    pub id: usize,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct ReplacePatch {
     id: usize,
     from: String,
     to: String,
+    #[serde(default)]
+    unresolved: Option<String>,
 }
 
 // 整段重写：改动铺满全段时（断句重排之类）用它。这种情况下局部替换反而更贵——
@@ -76,12 +82,30 @@ struct ReplacePatch {
 struct RewritePatch {
     id: usize,
     replacedtext: String,
+    #[serde(default)]
+    unresolved: Option<String>,
+}
+
+// 仅标记存疑、不直接改字（供第二遍结合词表与课件 OCR 复核）。
+#[derive(Debug, Clone, Deserialize)]
+struct DoubtOnlyPatch {
+    id: usize,
+    unresolved: String,
 }
 
 /// 一段上要做的改动。
 enum Edit {
     Replace { from: String, to: String },
     Rewrite(String),
+}
+
+/// 校验候选文本未引入不成对的 LaTeX 定界符（`\(` 与 `\)`、`\[` 与 `\]`）。
+fn has_balanced_latex_delimiters(original: &str, candidate: &str) -> bool {
+    let orig_inline_balanced = original.matches("\\(").count() == original.matches("\\)").count();
+    let orig_block_balanced = original.matches("\\[").count() == original.matches("\\]").count();
+    let cand_inline_balanced = candidate.matches("\\(").count() == candidate.matches("\\)").count();
+    let cand_block_balanced = candidate.matches("\\[").count() == candidate.matches("\\]").count();
+    (!orig_inline_balanced || cand_inline_balanced) && (!orig_block_balanced || cand_block_balanced)
 }
 
 /// 把若干「把 from 换成 to」应用到一段文本上。
@@ -135,44 +159,53 @@ fn load_correction_segments(
         .collect()
 }
 
-/// 解析模型返回的 patch 列表。按批内 id 定位分段，单条异常（id 越界/重复/字段缺失）
-/// 一律跳过而不拖垮整批；只有当整体连合法 JSON 数组都解析不出（多为输出截断）时才报错。
-/// 模型只返回需要修改的条目；未返回或被跳过的分段保持原文。
-pub fn parse_corrections(
+/// 解析模型返回的 patch 列表，并同时提取 `unresolved` 存疑标记。
+pub fn parse_corrections_with_doubts(
     raw: &[CorrectionSegment],
     content: &str,
-) -> AppResult<Vec<CorrectionSegment>> {
-    // 宽松解析：先严格 JSON，失败再修复 LaTeX 反斜杠转义后重试（与章节/出题共用）。
-    // 先收成 Value 数组，再逐条尝试转 patch——这样单条结构异常不会废掉整批。
+) -> AppResult<(Vec<CorrectionSegment>, Vec<DoubtSegment>)> {
     let values: Vec<serde_json::Value> = crate::pipeline::ai::parse_lenient_json(content)?;
     let mut out = raw.to_vec();
     let mut edits: std::collections::HashMap<usize, Vec<Edit>> = std::collections::HashMap::new();
+    let mut doubts: Vec<DoubtSegment> = Vec::new();
+
+    let push_doubt = |doubts: &mut Vec<DoubtSegment>, id: usize, reason: Option<String>| {
+        if let Some(r) = reason.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            if !doubts.iter().any(|d| d.id == id) {
+                doubts.push(DoubtSegment { id, reason: r });
+            }
+        }
+    };
 
     for value in values {
-        // 先按局部替换认，认不出再按整段重写认。两种都不是 → 跳过这一条。
-        let (id, edit) = if let Ok(patch) = serde_json::from_value::<ReplacePatch>(value.clone()) {
-            (
-                patch.id,
-                Edit::Replace {
-                    from: patch.from,
-                    to: patch.to,
-                },
-            )
-        } else if let Ok(patch) = serde_json::from_value::<RewritePatch>(value) {
-            (patch.id, Edit::Rewrite(patch.replacedtext))
-        } else {
-            continue; // 单条字段缺失/类型不符 → 跳过
-        };
-        if id >= raw.len() {
-            continue; // id 越界（串位/编造）→ 跳过
+        if let Ok(patch) = serde_json::from_value::<ReplacePatch>(value.clone()) {
+            if patch.id >= raw.len() {
+                continue;
+            }
+            push_doubt(&mut doubts, patch.id, patch.unresolved);
+            edits.entry(patch.id).or_default().push(Edit::Replace {
+                from: patch.from,
+                to: patch.to,
+            });
+        } else if let Ok(patch) = serde_json::from_value::<RewritePatch>(value.clone()) {
+            if patch.id >= raw.len() {
+                continue;
+            }
+            push_doubt(&mut doubts, patch.id, patch.unresolved);
+            edits
+                .entry(patch.id)
+                .or_default()
+                .push(Edit::Rewrite(patch.replacedtext));
+        } else if let Ok(patch) = serde_json::from_value::<DoubtOnlyPatch>(value) {
+            if patch.id >= raw.len() {
+                continue;
+            }
+            push_doubt(&mut doubts, patch.id, Some(patch.unresolved));
         }
-        edits.entry(id).or_default().push(edit);
     }
 
     for (id, edits) in edits {
         let orig = &raw[id];
-        // 同一段既给了整段重写又给了局部替换时以整段重写为准（取第一条）：
-        // 两种混着往同一段上招呼，结果取决于顺序，不如挑一个说得清的规则。
         let rewritten = edits.iter().find_map(|edit| match edit {
             Edit::Rewrite(text) => Some(text.clone()),
             Edit::Replace { .. } => None,
@@ -190,20 +223,37 @@ pub fn parse_corrections(
                 apply_replacements(&orig.text, &pairs)
             }
         };
-        // 文本为空是合法的「整段删除」：当一段全是语气词/口头禅（如「哎。」）时，
-        // 模型按提示词把它清空。这里保留分段（时间戳不变，满足下游行数一致校验），
-        // 只把文本置空——该时间段不再显示字幕，也不污染文稿/笔记。
+        let trimmed = text.trim().to_string();
+        if !has_balanced_latex_delimiters(&orig.text, &trimmed) {
+            push_doubt(
+                &mut doubts,
+                id,
+                Some("公式定界符不成对，已保留原文待复核".into()),
+            );
+            continue;
+        }
         out[id] = CorrectionSegment {
             start_ms: orig.start_ms,
             end_ms: orig.end_ms,
-            text: text.trim().to_string(),
+            text: trimmed,
         };
     }
 
-    Ok(out)
+    doubts.sort_by_key(|d| d.id);
+    Ok((out, doubts))
 }
 
-async fn overwrite_transcript_texts_if_unchanged(
+/// 解析模型返回的 patch 列表。按批内 id 定位分段，单条异常（id 越界/重复/字段缺失）
+/// 一律跳过而不拖垮整批；只有当整体连合法 JSON 数组都解析不出（多为输出截断）时才报错。
+/// 模型只返回需要修改的条目；未返回或被跳过的分段保持原文。
+pub fn parse_corrections(
+    raw: &[CorrectionSegment],
+    content: &str,
+) -> AppResult<Vec<CorrectionSegment>> {
+    parse_corrections_with_doubts(raw, content).map(|(segments, _)| segments)
+}
+
+pub(crate) async fn overwrite_transcript_texts_if_unchanged(
     db: &Db,
     video_id: &str,
     expected: &[TranscriptSegment],
@@ -243,8 +293,13 @@ async fn overwrite_transcript_texts_if_unchanged(
         ));
     }
     for ((row, original), segment) in rows.iter().zip(expected).zip(corrected) {
+        let next_text = if segment.text.trim().is_empty() && !original.text.trim().is_empty() {
+            original.text.trim()
+        } else {
+            segment.text.trim()
+        };
         let result = sqlx::query("UPDATE transcripts SET text=? WHERE id=? AND text=?")
-            .bind(segment.text.trim())
+            .bind(next_text)
             .bind(row.id)
             .bind(&original.text)
             .execute(&mut *tx)
@@ -287,11 +342,11 @@ async fn correct_batch_once(
     batch: &[CorrectionSegment],
     batch_json: &str,
     attempt: usize,
-) -> AppResult<Vec<CorrectionSegment>> {
+) -> AppResult<(Vec<CorrectionSegment>, Vec<DoubtSegment>)> {
     let req = crate::llm::prompts::transcript_correction_request(model, batch_json);
     match provider.complete(&req).await {
         Ok(resp) => {
-            let parsed = parse_corrections(batch, &resp.content);
+            let parsed = parse_corrections_with_doubts(batch, &resp.content);
             let status = match &parsed {
                 Ok(_) if attempt == 1 => "已应用".to_string(),
                 Ok(_) => format!("已应用（第 {attempt} 次重试成功）"),
@@ -325,26 +380,21 @@ async fn correct_batch(
     video_id: &str,
     batch: &[CorrectionSegment],
     account_halted: &AtomicBool,
-) -> AppResult<Option<Vec<CorrectionSegment>>> {
+) -> AppResult<Option<(Vec<CorrectionSegment>, Vec<DoubtSegment>)>> {
     let batch_json = build_batch_request_json(batch)?;
     let mut last_err: Option<AppError> = None;
     for attempt in 1..=CORRECTION_MAX_ATTEMPTS {
-        // 其他并发批次已经确认账号不可用时，不再发新的请求。已经在途的请求无法
-        // 撤回，但它们返回后也会在下面立即停止，不会继续吃后续重试预算。
         if account_halted.load(Ordering::SeqCst) {
             return Ok(None);
         }
         match correct_batch_once(provider, model, video_id, batch, &batch_json, attempt).await {
             Ok(fixed) => return Ok(Some(fixed)),
             Err(error) => {
-                // 鉴权、余额、权限以及确定的请求错误不会随退避改变。账号错误还会
-                // 通过上面的共享标志阻止其他批次继续调用同一个端点。
                 if correction_error_is_final(&error, account_halted) {
                     return Err(error);
                 }
                 last_err = Some(error);
                 if attempt < CORRECTION_MAX_ATTEMPTS {
-                    // 退避，缓解限流：第 1 次失败等 0.5s，第 2 次等 1s。
                     tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64))
                         .await;
                 }
@@ -357,12 +407,13 @@ async fn correct_batch(
 struct CorrectionBatchResult {
     applied: bool,
     segments: Vec<CorrectionSegment>,
+    doubts: Vec<DoubtSegment>,
     error: Option<AppError>,
 }
 
-fn assemble_corrections(results: Vec<CorrectionBatchResult>) -> AppResult<Vec<CorrectionSegment>> {
-    // 账号错误必须原样冒泡：消息里有充值/Key/权限提示，变体里还可能带真正失败的
-    // Profile。把它压成通用 Pipeline 错误会同时丢掉用户提示与上层停机所需的 scope。
+fn assemble_corrections(
+    results: Vec<CorrectionBatchResult>,
+) -> AppResult<(Vec<CorrectionSegment>, Vec<usize>)> {
     if results.iter().any(|result| {
         result
             .error
@@ -380,9 +431,6 @@ fn assemble_corrections(results: Vec<CorrectionBatchResult>) -> AppResult<Vec<Co
     }
 
     let failed_count = results.iter().filter(|result| !result.applied).count();
-    // 仅当「全部批次」都失败时才整体报错（多为模型/网络不可用）。
-    // 否则：成功批应用纠正结果，失败批沿用其原始分段，二者按顺序拼回——
-    // 失败批保留原文，但已识别成功的批次照常落库，不再因个别批失败而整篇放弃。
     if failed_count == results.len() {
         let first_error = results.into_iter().find_map(|result| result.error);
         return Err(match first_error {
@@ -399,10 +447,60 @@ fn assemble_corrections(results: Vec<CorrectionBatchResult>) -> AppResult<Vec<Co
     }
 
     let mut corrected = Vec::new();
+    let mut doubt_indices = Vec::new();
     for result in results {
+        let base = corrected.len();
+        for d in &result.doubts {
+            if d.id < result.segments.len() {
+                doubt_indices.push(base + d.id);
+            }
+        }
+        if !result.applied {
+            for offset in 0..result.segments.len() {
+                doubt_indices.push(base + offset);
+            }
+        }
         corrected.extend(result.segments);
     }
-    Ok(corrected)
+    doubt_indices.sort_unstable();
+    doubt_indices.dedup();
+    Ok((corrected, doubt_indices))
+}
+
+/// 读取最近一次第一遍纠错留下的存疑分段全局下标列表（`None` 表示尚未跑过第一遍纠错记录）。
+pub async fn load_unresolved_doubt_indices(db: &Db, video_id: &str) -> Option<Vec<usize>> {
+    let payload: Option<String> = sqlx::query_scalar(
+        "SELECT payload_ref FROM chunk_results
+         WHERE video_id = ? AND node_key = 'transcript_doubts' AND chunk_key = '0'",
+    )
+    .bind(video_id)
+    .fetch_optional(&db.pool)
+    .await
+    .ok()
+    .flatten();
+    payload.and_then(|json| serde_json::from_str::<Vec<usize>>(&json).ok())
+}
+
+async fn save_unresolved_doubt_indices(db: &Db, video_id: &str, indices: &[usize]) {
+    let Ok(payload) = serde_json::to_string(indices) else {
+        return;
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let _ = sqlx::query(
+        "INSERT INTO chunk_results (
+            video_id, node_key, chunk_key, source_range,
+            input_digest, payload_ref, validated_at
+         )
+         VALUES (?, 'transcript_doubts', '0', 'all', 'v1', ?, ?)
+         ON CONFLICT(video_id, node_key, chunk_key) DO UPDATE SET
+            payload_ref = excluded.payload_ref,
+            validated_at = excluded.validated_at",
+    )
+    .bind(video_id)
+    .bind(payload)
+    .bind(now)
+    .execute(&db.pool)
+    .await;
 }
 
 #[derive(Deserialize)]
@@ -459,63 +557,190 @@ async fn raw_correction_segments(
         .collect()
 }
 
+#[derive(Serialize, Deserialize)]
+struct CachedCorrectionBatch {
+    segments: Vec<CorrectionSegment>,
+    doubts: Vec<DoubtSegment>,
+}
+
+fn batch_input_digest(model: &str, batch_json: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(model.as_bytes());
+    hasher.update(b"|");
+    hasher.update(batch_json.as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    digest[..16].to_string()
+}
+
+async fn load_cached_correction_batches(
+    db: &Db,
+    video_id: &str,
+) -> std::collections::HashMap<usize, (String, CachedCorrectionBatch)> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT chunk_key, input_digest, payload_ref
+         FROM chunk_results
+         WHERE video_id = ? AND node_key = 'transcript_correction_batch'",
+    )
+    .bind(video_id)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap_or_default();
+    rows.into_iter()
+        .filter_map(|(key, digest, payload)| {
+            let idx = key.parse::<usize>().ok()?;
+            let cached = serde_json::from_str::<CachedCorrectionBatch>(&payload).ok()?;
+            Some((idx, (digest, cached)))
+        })
+        .collect()
+}
+
+async fn save_cached_correction_batch(
+    db: &Db,
+    video_id: &str,
+    batch_idx: usize,
+    input_digest: &str,
+    segments: &[CorrectionSegment],
+    doubts: &[DoubtSegment],
+) {
+    let Ok(payload) = serde_json::to_string(&CachedCorrectionBatch {
+        segments: segments.to_vec(),
+        doubts: doubts.to_vec(),
+    }) else {
+        return;
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let _ = sqlx::query(
+        "INSERT INTO chunk_results (
+            video_id, node_key, chunk_key, source_range,
+            input_digest, payload_ref, validated_at
+         )
+         VALUES (?, 'transcript_correction_batch', ?, 'all', ?, ?, ?)
+         ON CONFLICT(video_id, node_key, chunk_key) DO UPDATE SET
+            input_digest = excluded.input_digest,
+            payload_ref = excluded.payload_ref,
+            validated_at = excluded.validated_at",
+    )
+    .bind(video_id)
+    .bind(batch_idx.to_string())
+    .bind(input_digest)
+    .bind(payload)
+    .bind(now)
+    .execute(&db.pool)
+    .await;
+}
+
 async fn correct_transcript_segments(
     db: &Db,
     provider: &Provider,
     model: &str,
     video_id: &str,
     segments: Vec<CorrectionSegment>,
+    use_cache: bool,
     progress: crate::pipeline::ai::Progress<'_>,
 ) -> AppResult<Vec<CorrectionSegment>> {
     let concurrency = correction_concurrency(db).await;
-    // 用拥有所有权的批，避免在 async 闭包里借用引用形参（HRTB 生命周期问题）。
     let batches: Vec<Vec<CorrectionSegment>> = segments
         .chunks(CORRECTION_BATCH_SIZE)
         .map(<[_]>::to_vec)
         .collect();
 
-    // 并发跑各批（buffered 保持原顺序）：批之间独立，并发后 1 小时视频快很多。
-    // 任一批失败（截断/格式不符/调用出错）都不落库部分成果，避免正式文稿半纠错半原文。
+    let mut cached_by_idx = if use_cache {
+        load_cached_correction_batches(db, video_id).await
+    } else {
+        std::collections::HashMap::new()
+    };
+
     let account_halted = Arc::new(AtomicBool::new(false));
     let total = batches.len();
-    let mut results: Vec<CorrectionBatchResult> = Vec::with_capacity(total);
-    let mut stream = futures_util::stream::iter(batches)
-        .map(|batch| {
+    let indexed_batches: Vec<(usize, Vec<CorrectionSegment>, Option<CachedCorrectionBatch>)> =
+        batches
+            .into_iter()
+            .enumerate()
+            .map(|(idx, batch)| {
+                let cached = build_batch_request_json(&batch)
+                    .ok()
+                    .and_then(|json| {
+                        let digest = batch_input_digest(model, &json);
+                        cached_by_idx
+                            .remove(&idx)
+                            .filter(|(stored_digest, entry)| {
+                                stored_digest == &digest && entry.segments.len() == batch.len()
+                            })
+                            .map(|(_, entry)| entry)
+                    });
+                (idx, batch, cached)
+            })
+            .collect();
+
+    let mut indexed_results: Vec<(usize, CorrectionBatchResult)> = Vec::with_capacity(total);
+    let mut stream = futures_util::stream::iter(indexed_batches)
+        .map(|(idx, batch, cached)| {
             let account_halted = Arc::clone(&account_halted);
             async move {
+                if let Some(entry) = cached {
+                    return (
+                        idx,
+                        CorrectionBatchResult {
+                            applied: true,
+                            segments: entry.segments,
+                            doubts: entry.doubts,
+                            error: None,
+                        },
+                    );
+                }
                 match correct_batch(provider, model, video_id, &batch, &account_halted).await {
-                    Ok(Some(fixed)) => CorrectionBatchResult {
-                        applied: true,
-                        segments: fixed,
-                        error: None,
-                    },
-                    // 另一个批次已确认账号不可用，本批没有发请求，保留原文等首个
-                    // Account 错误在汇总时原样冒泡。
-                    Ok(None) => CorrectionBatchResult {
-                        applied: false,
-                        segments: batch,
-                        error: None,
-                    },
+                    Ok(Some((fixed, doubts))) => {
+                        if use_cache {
+                            if let Ok(json) = build_batch_request_json(&batch) {
+                                let digest = batch_input_digest(model, &json);
+                                save_cached_correction_batch(
+                                    db, video_id, idx, &digest, &fixed, &doubts,
+                                )
+                                .await;
+                            }
+                        }
+                        (
+                            idx,
+                            CorrectionBatchResult {
+                                applied: true,
+                                segments: fixed,
+                                doubts,
+                                error: None,
+                            },
+                        )
+                    }
+                    Ok(None) => (
+                        idx,
+                        CorrectionBatchResult {
+                            applied: false,
+                            segments: batch,
+                            doubts: Vec::new(),
+                            error: None,
+                        },
+                    ),
                     Err(error) => {
                         eprintln!(
                             "transcript correction batch failed, keeping raw transcript: {error}"
                         );
-                        CorrectionBatchResult {
-                            applied: false,
-                            segments: batch,
-                            error: Some(error),
-                        }
+                        (
+                            idx,
+                            CorrectionBatchResult {
+                                applied: false,
+                                segments: batch,
+                                doubts: Vec::new(),
+                                error: Some(error),
+                            },
+                        )
                     }
                 }
             }
         })
-        .buffered(concurrency);
+        .buffer_unordered(concurrency);
 
-    // 逐批上报。这一段此前整个压在一个静止的 98% 底下：一小时的课要纠十几批，
-    // 每批一次模型往返，用户看到的是进度条卡死在 98% 好几分钟。
     while let Some(item) = stream.next().await {
-        results.push(item);
-        let done = results.len();
+        indexed_results.push(item);
+        let done = indexed_results.len();
         crate::pipeline::ai::report(
             progress,
             done as f64 / total as f64,
@@ -523,8 +748,13 @@ async fn correct_transcript_segments(
         );
     }
     drop(stream);
+    indexed_results.sort_by_key(|(idx, _)| *idx);
+    let results: Vec<CorrectionBatchResult> =
+        indexed_results.into_iter().map(|(_, res)| res).collect();
 
-    assemble_corrections(results)
+    let (corrected, doubt_indices) = assemble_corrections(results)?;
+    save_unresolved_doubt_indices(db, video_id, &doubt_indices).await;
+    Ok(corrected)
 }
 
 fn transcript_required(rows: &[TranscriptSegment]) -> AppResult<()> {
@@ -549,9 +779,12 @@ pub async fn autocorrect_transcript(
     transcript_required(&rows)?;
     let segments = load_correction_segments(&rows);
     let corrected =
-        correct_transcript_segments(db, provider, model, video_id, segments, progress).await?;
+        correct_transcript_segments(db, provider, model, video_id, segments, true, progress)
+            .await?;
 
-    overwrite_transcript_texts_if_unchanged(db, video_id, &rows, &corrected).await
+    overwrite_transcript_texts_if_unchanged(db, video_id, &rows, &corrected).await?;
+    let _ = crate::commands::transcripts::optimize_video_transcript_sentences(db, video_id).await;
+    Ok(())
 }
 
 /// 从不可变的导入/ASR 备份重新纠错，但不先用备份覆盖当前文稿。只有模型成功且
@@ -567,9 +800,11 @@ pub async fn recorrect_transcript(
     transcript_required(&current)?;
     let raw = raw_correction_segments(db, video_id, &current).await?;
     let corrected =
-        correct_transcript_segments(db, provider, model, video_id, raw, progress).await?;
+        correct_transcript_segments(db, provider, model, video_id, raw, false, progress).await?;
 
-    overwrite_transcript_texts_if_unchanged(db, video_id, &current, &corrected).await
+    overwrite_transcript_texts_if_unchanged(db, video_id, &current, &corrected).await?;
+    let _ = crate::commands::transcripts::optimize_video_transcript_sentences(db, video_id).await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -827,7 +1062,7 @@ mod tests {
     #[test]
     fn assemble_corrections_applies_successful_batches_on_partial_failure() {
         // 一批成功一批失败：成功批用纠正结果，失败批沿用原文，整体仍应用（不再整篇放弃）。
-        let out = assemble_corrections(vec![
+        let (out, doubts) = assemble_corrections(vec![
             CorrectionBatchResult {
                 applied: true,
                 segments: vec![CorrectionSegment {
@@ -835,6 +1070,7 @@ mod tests {
                     end_ms: 1000,
                     text: "第一段已纠正".into(),
                 }],
+                doubts: Vec::new(),
                 error: None,
             },
             CorrectionBatchResult {
@@ -844,6 +1080,7 @@ mod tests {
                     end_ms: 2000,
                     text: "第二段原文".into(),
                 }],
+                doubts: Vec::new(),
                 error: Some(AppError::Other("输出格式错误".into())),
             },
         ])
@@ -852,6 +1089,25 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].text, "第一段已纠正");
         assert_eq!(out[1].text, "第二段原文");
+        assert_eq!(doubts, vec![1], "失败批次应自动标记为待复核");
+    }
+
+    #[test]
+    fn parse_corrections_with_doubts_extracts_unresolved_and_rejects_unbalanced_latex() {
+        let raw = vec![
+            seg(0, 1000, "这里讲的是 m 零"),
+            seg(1000, 2000, "专有名词不确定"),
+        ];
+        let (out, doubts) = parse_corrections_with_doubts(
+            &raw,
+            r#"[{"id":0,"from":"m 零","to":"\\(m_0"},{"id":1,"unresolved":"同音专业词待结合板书确认"}]"#,
+        )
+        .unwrap();
+        assert_eq!(out[0].text, "这里讲的是 m 零", "不成对的公式定界符应拒绝改动并保留原文");
+        assert_eq!(out[1].text, "专有名词不确定");
+        assert_eq!(doubts.len(), 2);
+        assert_eq!(doubts[0].id, 0);
+        assert_eq!(doubts[1].id, 1);
     }
 
     #[test]
@@ -863,6 +1119,7 @@ mod tests {
                 end_ms: 1000,
                 text: "原文".into(),
             }],
+            doubts: Vec::new(),
             error: Some(AppError::Other("模型输出不是 JSON".into())),
         }])
         .unwrap_err();
@@ -933,6 +1190,7 @@ mod tests {
                     end_ms: 1000,
                     text: "已纠正".into(),
                 }],
+                doubts: Vec::new(),
                 error: None,
             },
             CorrectionBatchResult {
@@ -942,6 +1200,7 @@ mod tests {
                     end_ms: 2000,
                     text: "原文".into(),
                 }],
+                doubts: Vec::new(),
                 error: Some(account),
             },
         ])

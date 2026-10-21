@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Course, Video } from "@/lib/types";
 import { displayTitle } from "@/lib/videoTitle";
 import { usePlayer } from "@/stores/player";
+import { useJobs } from "@/stores/jobs";
 import { useAssistantUi } from "@/stores/assistant";
 
 const { mockIpc } = vi.hoisted(() => ({
@@ -30,12 +31,17 @@ const { mockIpc } = vi.hoisted(() => ({
     },
     pipeline: {
       process: vi.fn(),
+      processMany: vi.fn(),
+      cancel: vi.fn(),
+      cancelAll: vi.fn(),
+      rerunStage: vi.fn(),
       dismiss: vi.fn(),
       jobs: vi.fn(),
       active: vi.fn(),
       recorrect: vi.fn(),
     },
-    transcripts: { list: vi.fn(), update: vi.fn() },
+    transcripts: { list: vi.fn(), update: vi.fn(), review: vi.fn(), runReview: vi.fn() },
+    playbackMarks: { list: vi.fn(), mark: vi.fn() },
     ai: {
       getProfiles: vi.fn(),
       saveProfiles: vi.fn(),
@@ -89,6 +95,9 @@ const { mockIpc } = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/ipc", () => ({ ipc: mockIpc }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn().mockResolvedValue(() => undefined),
+}));
 vi.mock("@/features/knowledge/ConceptsPanel", () => ({
   ConceptsPanel: ({
     onClose,
@@ -215,6 +224,7 @@ describe("Home selected-video integration", () => {
 
   beforeEach(() => {
     localStorage.clear();
+    useJobs.setState({ byVideo: {} });
     useAssistantUi.setState({
       open: false,
       side: "right",
@@ -247,10 +257,15 @@ describe("Home selected-video integration", () => {
     mockIpc.videos.cover.mockResolvedValue([]);
     mockIpc.pipeline.jobs.mockResolvedValue([]);
     mockIpc.pipeline.active.mockResolvedValue([]);
-    mockIpc.pipeline.process.mockResolvedValue(undefined);
+    mockIpc.pipeline.process.mockReset().mockResolvedValue(undefined);
+    mockIpc.pipeline.processMany.mockReset().mockResolvedValue(undefined);
+    mockIpc.pipeline.cancel.mockReset().mockResolvedValue(undefined);
+    mockIpc.pipeline.cancelAll.mockReset().mockResolvedValue(undefined);
     mockIpc.pipeline.dismiss.mockResolvedValue(undefined);
     mockIpc.transcripts.list.mockResolvedValue([]);
     mockIpc.transcripts.update.mockReset().mockResolvedValue(undefined);
+    mockIpc.transcripts.review.mockReset().mockResolvedValue(null);
+    mockIpc.playbackMarks.list.mockReset().mockResolvedValue([]);
     mockIpc.ai.getChapters.mockResolvedValue([]);
     mockIpc.ai.getNotes.mockResolvedValue(null);
     mockIpc.ai.getQuiz.mockResolvedValue(null);
@@ -289,6 +304,119 @@ describe("Home selected-video integration", () => {
     mockIpc.dev.clearLlmUsage.mockResolvedValue(undefined);
   });
 
+  it("preprocessing: keeps correction separate and retries only the selected lesson", async () => {
+    const partial = { ...video, processed_status: "done", has_transcript: true,
+      preprocessing: { status: "partial", completed: 9, total: 10, failed: 1, stage: "chapters", message: "missing start_ms" } };
+    mockIpc.videos.list.mockResolvedValue([partial]);
+    mockIpc.pipeline.jobs.mockResolvedValue([
+      { id: "asr-1", video_id: video.id, stage: "asr", status: "done", progress: 1, message: null },
+      { id: "chapters-1", video_id: video.id, stage: "chapters", status: "failed", progress: 0, message: "missing start_ms" },
+    ]);
+    await renderHome();
+    fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "视频操作" }));
+    expect(screen.getByRole("menuitem", { name: "重新纠错" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "重试失败项" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("menuitem", { name: "预处理详情" }));
+    const dialog = await screen.findByRole("dialog", { name: "预处理详情" });
+    expect(await within(dialog).findByText(/missing start_ms/)).toBeInTheDocument();
+    const rerunAsrBtn = within(dialog).getByRole("button", { name: "重新处理「语音识别」" });
+    mockIpc.pipeline.rerunStage.mockResolvedValue(undefined);
+    fireEvent.click(rerunAsrBtn);
+    await waitFor(() => expect(mockIpc.pipeline.rerunStage).toHaveBeenCalledWith(video.id, "asr"));
+    fireEvent.click(within(dialog).getByRole("button", { name: "关闭预处理详情" }));
+    const retry = screen.getByRole("button", { name: /^重试失败项：/ });
+    fireEvent.click(retry);
+    fireEvent.click(retry);
+    await waitFor(() => expect(mockIpc.pipeline.process).toHaveBeenCalledTimes(1));
+    expect(mockIpc.pipeline.process).toHaveBeenCalledWith(video.id);
+    expect(useJobs.getState().byVideo[video.id].asr.status).toBe("done");
+    expect(screen.getByRole("heading", { name: "Downloads", hidden: true })).toBeInTheDocument();
+    expect(screen.queryByLabelText("任务页面")).not.toBeInTheDocument();
+  });
+
+  it("preprocessing: course action includes incomplete lessons and keeps ready lessons", async () => {
+    mockIpc.videos.list.mockResolvedValue([
+      { ...video, id: "ready", has_transcript: true, processed_status: "done", preprocessing: { status: "done", completed: 10, total: 10, failed: 0, stage: null, message: null } },
+      { ...video, id: "pending", title: "第二课", has_transcript: false, processed_status: "pending" },
+      { ...video, id: "partial", title: "第三课", has_transcript: true, processed_status: "done", preprocessing: { status: "partial", completed: 9, total: 10, failed: 1, stage: "chapters", message: "parse failed" } },
+    ]);
+    await renderHome();
+    fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "预处理本课程（2 节）" }));
+    await waitFor(() => expect(mockIpc.pipeline.processMany).toHaveBeenCalledWith(["pending", "partial"]));
+    expect(screen.getByRole("heading", { name: "Downloads" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("任务页面")).not.toBeInTheDocument();
+  });
+
+  it("preprocessing: course menu starts the selected course without navigating away", async () => {
+    mockIpc.videos.list.mockResolvedValue([{ ...video, has_transcript: false }]);
+    await renderHome();
+    const sidebar = await screen.findByRole("complementary", { name: "主导航侧栏" });
+    fireEvent.click(within(sidebar).getByRole("button", { name: "课程操作" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "预处理本课程" }));
+    await waitFor(() => expect(mockIpc.pipeline.processMany).toHaveBeenCalledWith([video.id]));
+    expect(screen.getByRole("heading", { name: "全部课程" })).toBeInTheDocument();
+  });
+
+  it("preprocessing: stopping keeps completed steps and allows continuing", async () => {
+    const running = { ...video, processed_status: "processing", has_transcript: true,
+      preprocessing: { status: "running", completed: 1, total: 2, failed: 0, stage: "chapters", message: null } };
+    mockIpc.videos.list.mockResolvedValue([running]);
+    mockIpc.pipeline.active.mockResolvedValue([running]);
+    mockIpc.pipeline.jobs.mockResolvedValue([
+      { id: "asr-1", video_id: video.id, stage: "asr", status: "done", progress: 1, message: null },
+      { id: "chapters-1", video_id: video.id, stage: "chapters", status: "running", progress: 0.5, message: null },
+    ]);
+    mockIpc.pipeline.cancel.mockImplementation(async () => {
+      mockIpc.pipeline.active.mockResolvedValue([]);
+      mockIpc.pipeline.jobs.mockResolvedValue([
+        { id: "asr-1", video_id: video.id, stage: "asr", status: "done", progress: 1, message: null },
+        { id: "chapters-1", video_id: video.id, stage: "chapters", status: "canceled", progress: 0, message: "已取消" },
+      ]);
+    });
+    await renderHome();
+    fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^查看进度：/ }));
+    const dialog = await screen.findByRole("dialog", { name: "预处理详情" });
+    fireEvent.click(await within(dialog).findByRole("button", { name: "停止任务" }));
+    await waitFor(() => expect(mockIpc.pipeline.cancel).toHaveBeenCalledWith(video.id));
+    await waitFor(() => expect(useJobs.getState().byVideo[video.id].chapters.status).toBe("canceled"));
+    expect(useJobs.getState().byVideo[video.id].asr.status).toBe("done");
+    expect(within(dialog).getByRole("button", { name: "继续预处理" })).toBeInTheDocument();
+    expect(mockIpc.pipeline.process).not.toHaveBeenCalled();
+  });
+
+  it("preprocessing: stopping a course leaves other courses running", async () => {
+    const running = { ...video, processed_status: "processing", preprocessing: { status: "running", completed: 1, total: 2, failed: 0, stage: "chapters", message: null } };
+    mockIpc.videos.list.mockResolvedValue([running]);
+    mockIpc.pipeline.active.mockResolvedValue([running, { ...running, id: "other-video", course_id: "other-course" }]);
+    mockIpc.pipeline.jobs.mockImplementation(async (id: string) => [
+      { id: `${id}-asr`, video_id: id, stage: "asr", status: "done", progress: 1, message: null },
+      { id: `${id}-chapters`, video_id: id, stage: "chapters", status: "running", progress: 0.5, message: null },
+    ]);
+    await renderHome();
+    fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "停止本课程" }));
+    await waitFor(() => expect(mockIpc.pipeline.cancel).toHaveBeenCalledTimes(1));
+    expect(mockIpc.pipeline.cancel).toHaveBeenCalledWith(video.id);
+    expect(mockIpc.pipeline.cancelAll).not.toHaveBeenCalled();
+  });
+
+  it("preprocessing: recovered AI failure stays visible under its course in the queue", async () => {
+    mockUseContainerWidth.useContainerWidth.mockReturnValue("compact");
+    mockIpc.pipeline.active.mockResolvedValue([{ ...video, processed_status: "done" }]);
+    mockIpc.pipeline.jobs.mockResolvedValue([
+      { id: "asr-1", video_id: video.id, stage: "asr", status: "done", progress: 1, message: null },
+      { id: "chapters-1", video_id: video.id, stage: "chapters", status: "failed", progress: 0, message: "missing start_ms" },
+    ]);
+    await renderHome();
+    fireEvent.click(await screen.findByRole("button", { name: "任务" }));
+    expect(await screen.findByText(/missing start_ms/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Downloads" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
+  });
+
   it("keeps visible learning UI when the real selected-video panels mount", async () => {
     const { container } = await renderHome();
 
@@ -296,16 +424,16 @@ describe("Home selected-video integration", () => {
       await screen.findByRole("button", { name: /^Downloads/ }, { timeout: 5_000 }),
     );
     fireEvent.click(
-      await screen.findByRole("button", { name: /底层逻辑/ }, { timeout: 5_000 }),
+      await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }, { timeout: 5_000 }),
     );
 
     expect(container.firstElementChild).toHaveAttribute("data-bucket", "wide");
     expect(screen.getByRole("region", { name: "学习工作台" })).toBeInTheDocument();
-    expect(screen.getByText(displayTitle(video.title))).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: displayTitle(video.title) })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "概览" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "文稿" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "笔记" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "更多" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "工具" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("tab", { name: "笔记" }));
     // 笔记面板按需懒加载，Tiptap/NotesPanel 在完整套件并行跑时偶尔超过默认等待窗口。
@@ -314,9 +442,9 @@ describe("Home selected-video integration", () => {
     ).toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "学习工具" })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("tab", { name: "更多" }));
+    fireEvent.click(screen.getByRole("tab", { name: "工具" }));
     expect(
-      await screen.findByRole("group", { name: "更多学习资料" }),
+      await screen.findByRole("group", { name: "学习工具" }),
     ).toBeInTheDocument();
     // 练习已并入更多，是这里的默认视图。
     expect(screen.getByRole("button", { name: "练习" })).toBeInTheDocument();
@@ -333,7 +461,7 @@ describe("Home selected-video integration", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
 
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("media service unavailable");
@@ -366,7 +494,7 @@ describe("Home selected-video integration", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
 
     expect(screen.getByLabelText("学习工作台响应布局")).toHaveAttribute(
       "data-layout",
@@ -384,7 +512,7 @@ describe("Home selected-video integration", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
 
     expect(screen.getByLabelText("学习工作台响应布局")).toHaveAttribute(
       "data-layout",
@@ -402,9 +530,12 @@ describe("Home selected-video integration", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
-    fireEvent.click(screen.getByRole("button", { name: "队列" }));
+    const courseScroll = document.querySelector<HTMLElement>(".ca-scroll")!;
+    courseScroll.scrollTop = 140;
+    fireEvent.scroll(courseScroll);
+    fireEvent.click(screen.getByRole("button", { name: "任务" }));
 
-    expect(screen.getByLabelText("处理队列页面")).toBeInTheDocument();
+    expect(screen.getByLabelText("任务页面")).toBeInTheDocument();
 
     await waitFor(() => expect(mockBackButtonPress.onBackButtonPress).toHaveBeenCalled());
     const handler = mockBackButtonPress.onBackButtonPress.mock.calls[
@@ -419,10 +550,11 @@ describe("Home selected-video integration", () => {
     });
 
     await waitFor(() =>
-      expect(screen.queryByLabelText("处理队列页面")).not.toBeInTheDocument(),
+      expect(screen.queryByLabelText("任务页面")).not.toBeInTheDocument(),
     );
     // 标题层级调整后，选中课程时 h1 显示课程名。
     expect(screen.getByRole("heading", { name: "Downloads" })).toBeInTheDocument();
+    expect(document.querySelector<HTMLElement>(".ca-scroll")?.scrollTop).toBe(140);
     expect(mockIpc.app.exit).not.toHaveBeenCalled();
   });
 
@@ -555,7 +687,7 @@ describe("Home selected-video integration", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
     fireEvent.click(await screen.findByRole("tab", { name: /文稿/ }));
     const searchTrigger = await screen.findByRole("button", { name: "搜索文稿" });
     fireEvent.click(searchTrigger);
@@ -590,7 +722,7 @@ describe("Home selected-video integration", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
     fireEvent.click(await screen.findByRole("tab", { name: /文稿/ }));
     fireEvent.click((await screen.findAllByRole("button", { name: "编辑这句文稿" }))[0]);
     fireEvent.change(screen.getByLabelText("编辑文稿"), {
@@ -624,7 +756,7 @@ describe("Home selected-video integration", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
     fireEvent.click(await screen.findByRole("tab", { name: /文稿/ }));
     fireEvent.click(await screen.findByRole("button", { name: "搜索文稿" }));
 
@@ -652,7 +784,7 @@ describe("Home selected-video integration", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
     fireEvent.click(await screen.findByRole("tab", { name: /文稿/ }));
     fireEvent.click((await screen.findAllByRole("button", { name: "编辑这句文稿" }))[0]);
     fireEvent.change(screen.getByLabelText("编辑文稿"), {
@@ -680,7 +812,7 @@ describe("Home selected-video integration", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
     fireEvent.click(await screen.findByRole("tab", { name: /文稿/ }));
     fireEvent.click(await screen.findByRole("button", { name: "搜索文稿" }));
 
@@ -715,7 +847,7 @@ describe("Home selected-video integration", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
     fireEvent.click(await screen.findByRole("tab", { name: /文稿/ }));
     fireEvent.click((await screen.findAllByRole("button", { name: "编辑这句文稿" }))[0]);
     fireEvent.change(screen.getByLabelText("编辑文稿"), {
@@ -764,7 +896,7 @@ describe("Home selected-video integration", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
     fireEvent.click(await screen.findByRole("tab", { name: /文稿/ }));
     fireEvent.click((await screen.findAllByRole("button", { name: "编辑这句文稿" }))[0]);
     fireEvent.change(screen.getByLabelText("编辑文稿"), {
@@ -849,7 +981,7 @@ describe("Home selected-video integration", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
     fireEvent.click(await screen.findByRole("tab", { name: /文稿/ }));
     fireEvent.click(await screen.findByRole("button", { name: "搜索文稿" }));
     expect(screen.getByRole("searchbox", { name: "搜索文稿" })).toBeInTheDocument();
@@ -874,9 +1006,9 @@ describe("Home selected-video integration", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
     const stage = await screen.findByLabelText("课程视频舞台");
-    fireEvent.mouseEnter(stage);
+    fireEvent.mouseMove(stage);
     fireEvent.click(await screen.findByRole("button", { name: "全屏" }));
     expect(await screen.findByRole("button", { name: "退出全屏" })).toBeInTheDocument();
 
@@ -1102,7 +1234,7 @@ describe("Home selected-video integration", () => {
       "page",
     );
     expect(within(nav).getByRole("button", { name: "学习" })).toBeInTheDocument();
-    expect(within(nav).getByRole("button", { name: "队列" })).toBeInTheDocument();
+    expect(within(nav).getByRole("button", { name: "任务" })).toBeInTheDocument();
     expect(within(nav).getByRole("button", { name: "设置" })).toBeInTheDocument();
     expect(screen.getByRole("complementary", { name: "课程侧栏" })).toHaveClass(
       "ca-course-screen",
@@ -1133,9 +1265,9 @@ describe("Home selected-video integration", () => {
       ),
     );
 
-    fireEvent.click(within(nav).getByRole("button", { name: "队列" }));
-    expect(await screen.findByLabelText("处理队列页面")).toBeInTheDocument();
-    expect(within(nav).getByRole("button", { name: "队列" })).toHaveAttribute(
+    fireEvent.click(within(nav).getByRole("button", { name: "任务" }));
+    expect(await screen.findByLabelText("任务页面")).toBeInTheDocument();
+    expect(within(nav).getByRole("button", { name: "任务" })).toHaveAttribute(
       "aria-current",
       "page",
     );
@@ -1169,7 +1301,7 @@ describe("Home selected-video integration", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
 
     expect(screen.getByLabelText("学习工作台响应布局")).toHaveAttribute(
       "data-layout",
@@ -1194,7 +1326,7 @@ describe("Home selected-video integration", () => {
     expect(await screen.findByRole("navigation", { name: "主导航" })).toBeInTheDocument();
 
     fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
 
     expect(screen.getByLabelText("学习工作台响应布局")).toHaveAttribute(
       "data-layout",
@@ -1212,7 +1344,7 @@ describe("Home selected-video integration", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
 
     expect(screen.getByLabelText("学习工作台响应布局")).toHaveAttribute(
       "data-layout",
@@ -1230,7 +1362,7 @@ describe("Home selected-video integration", () => {
     await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
 
     expect(screen.getByLabelText("学习工作台响应布局")).toHaveAttribute(
       "data-layout",
@@ -1246,7 +1378,7 @@ describe("Home selected-video integration", () => {
     const { container } = await renderHome();
 
     fireEvent.click(await screen.findByRole("button", { name: /^Downloads/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /底层逻辑/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^打开视频：.*底层逻辑/ }));
 
     // 助手浮在内容上方，不再让主区让出宽度。
     const app = container.firstElementChild as HTMLElement;

@@ -1,6 +1,7 @@
 import { queryOptions } from "@tanstack/react-query";
 import { ipc } from "@/lib/ipc";
 import { qk } from "@/lib/queryKeys";
+import { useJobs } from "@/stores/jobs";
 
 /**
  * 被多处组件共同读取的查询。同一份缓存只该有一种取法：键、取数函数和轮询策略
@@ -18,13 +19,35 @@ export const queries = {
       enabled: !!courseId,
     }),
 
-  /** 讲稿在 ASR 跑完前是空的：空时每 2 秒轮询，拿到内容就停。 */
+  /** 讲稿在 ASR 跑完前是空的：仅在相关任务（audio/asr）处于运行或排队且页面可见时临时轮询；终态、取消或无任务时停止。 */
   transcripts: (videoId: string) =>
     queryOptions({
       queryKey: qk.transcripts(videoId),
       queryFn: () => ipc.transcripts.list(videoId),
-      refetchInterval: (query) =>
-        query.state.data && query.state.data.length > 0 ? false : 2000,
+      gcTime: 5 * 60_000,
+      refetchInterval: (query) => {
+        if (query.state.data && query.state.data.length > 0) return false;
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+          return false;
+        }
+        const jobs = useJobs.getState().byVideo[videoId];
+        if (!jobs) return false;
+        const asr = jobs.asr;
+        const audio = jobs.audio;
+        if (
+          asr?.status === "done" ||
+          asr?.status === "failed" ||
+          asr?.status === "canceled"
+        ) {
+          return false;
+        }
+        const active =
+          asr?.status === "running" ||
+          asr?.status === "pending" ||
+          audio?.status === "running" ||
+          audio?.status === "pending";
+        return active ? 2000 : false;
+      },
     }),
 
   chapters: (videoId: string) =>

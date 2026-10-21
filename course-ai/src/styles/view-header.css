@@ -8,10 +8,28 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 18px 28px 16px;
-  border-bottom: 1px solid var(--border-faint);
-  background: var(--surface-header);
+  padding: 16px 28px 14px;
+  border-bottom: 1px solid var(--line-soft);
+  background-color: color-mix(in srgb, var(--bg-app) 88%, transparent);
+  -webkit-backdrop-filter: var(--glass-blur-panel);
+  backdrop-filter: var(--glass-blur-panel);
   flex: none;
+  position: relative;
+  z-index: 20;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-app-region: drag;
+}
+
+.ca-view-header button,
+.ca-view-header input,
+.ca-view-header a,
+.ca-view-header [role="button"] {
+  -webkit-app-region: no-drag;
+}
+
+.ca-app[data-shell="sidebar"][data-sidebar="collapsed"] .ca-view-header {
+  padding-left: 28px;
 }
 
 .ca-view-header-text {

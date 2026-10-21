@@ -78,15 +78,19 @@ export interface CommentSection {
   emotes: CommentEmote[];
 }
 
-/**
- * 视频列表里的一条，比 Video 多一件事：库里到底有没有文稿。
- *
- * 菜单要靠它决定给「重新纠错」还是「开始处理」。自带字幕的视频在下载完当场就打上了
- * 字幕标记，那时流水线还没跑、一个字都没有——只看标记的话，菜单会对着一份不存在的
- * 文稿提议纠错，而那恰恰是唯一需要「开始处理」的情形。只有列表接口返回它。
- */
+/** 视频列表包含文稿可用性和预处理汇总；有文稿时仍可补齐其他学习资料。 */
 export interface VideoListItem extends Video {
   has_transcript: boolean;
+  preprocessing?: PreprocessingSummary;
+}
+
+export interface PreprocessingSummary {
+  status: "pending" | "queued" | "running" | "partial" | "done" | "failed";
+  completed: number;
+  total: number;
+  failed: number;
+  stage: string | null;
+  message: string | null;
 }
 
 export interface SubtitleTrack {
@@ -123,6 +127,16 @@ export interface TranscriptSegment {
   text: string;
 }
 
+export interface CourseOverviewVideo {
+  id: string;
+  course_id: string;
+  title: string;
+  order_index: number;
+  duration_ms: number | null;
+  position_ms: number | null;
+  last_studied_at?: number | null;
+}
+
 export interface DevLogEntry {
   id: number;
   at_ms: number;
@@ -131,6 +145,9 @@ export interface DevLogEntry {
   request: string;
   response: string;
   status: string;
+  request_bytes?: number;
+  response_bytes?: number;
+  truncated?: boolean;
 }
 
 /**
@@ -144,10 +161,14 @@ export interface LlmUsageTotals {
   label: string;
   model: string;
   calls: number;
+  unknown_usage_calls?: number;
   prompt_tokens: number;
   cached_tokens: number;
   completion_tokens: number;
   reasoning_tokens: number;
+  total_latency_ms?: number;
+  ttft_samples?: number;
+  total_ttft_ms?: number;
 }
 
 export interface TrashedVideo {
@@ -416,3 +437,5 @@ export interface AssistantContext {
   video_id?: string | null;
   position_ms?: number | null;
 }
+
+export type { PlaybackMark } from "@/lib/playbackMarks";

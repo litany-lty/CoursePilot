@@ -6,9 +6,9 @@ import {
   type AssistantSession,
 } from "./assistantSession";
 
-const INDEX_STORAGE_KEY = "course-ai-assistant-conversations:v1";
-const SESSION_STORAGE_KEY_PREFIX = "course-ai-assistant-conversation:v1:";
-const RECENT_QUESTIONS_STORAGE_KEY = "course-ai-assistant-recent-questions:v1";
+const INDEX_STORAGE_KEY = "quick-learning-assistant-conversations:v1";
+const SESSION_STORAGE_KEY_PREFIX = "quick-learning-assistant-conversation:v1:";
+const RECENT_QUESTIONS_STORAGE_KEY = "quick-learning-assistant-recent-questions:v1";
 const INDEX_VERSION = 1 as const;
 const LEGACY_CONVERSATION_ID = "conversation-legacy";
 

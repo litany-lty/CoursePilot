@@ -42,7 +42,7 @@ describe("WorkspaceLayout", () => {
     fireEvent.keyDown(separator(), { key: "ArrowLeft" });
     expect(separator()).toHaveAttribute("aria-valuenow", "504");
     expect(readVideoResumeState("a").studyPanelWidth).toBe(504);
-    expect(localStorage.getItem("course-ai-study-panel-width")).toBe("504");
+    expect(localStorage.getItem("quick-learning-study-panel-width")).toBe("504");
   });
 
   it("stacks and hides the resizer when the player cannot keep its minimum width", () => {

@@ -11,9 +11,11 @@ import { ErrorNote } from "@/ui/ErrorNote";
 import { PanelActions } from "./PanelActions";
 import { useStaleArtifacts } from "@/lib/useStaleArtifacts";
 import { useAiGeneration } from "@/lib/useAiGeneration";
+import { useJobs } from "@/stores/jobs";
+import { currentStage, stageMessage } from "@/lib/pipelineProgress";
 
 // 折叠是全局 UI 偏好（非按视频），存一个 localStorage 布尔即可。
-const COLLAPSE_KEY = "course-ai-summary-collapsed";
+const COLLAPSE_KEY = "quick-learning-summary-collapsed";
 
 function loadCollapsed(): boolean {
   try {
@@ -44,6 +46,16 @@ export function SummaryPanel({ videoId }: { videoId: string }) {
   } = useQuery(queries.summary(videoId));
   const stale = useStaleArtifacts(videoId);
   const generate = useAiGeneration(videoId, "summary");
+  const videoJobs = useJobs((s) => s.byVideo[videoId]);
+  const activeJob = videoJobs ? currentStage(videoJobs) : undefined;
+  const activeJobDescription =
+    activeJob && (activeJob.status === "running" || activeJob.status === "pending")
+      ? `${stageMessage(activeJob, t)}${
+          activeJob.status === "running" && activeJob.progress > 0
+            ? ` (${Math.round(activeJob.progress * 100)}%)`
+            : ""
+        }`
+      : undefined;
 
   function toggleCollapsed() {
     setCollapsed((c) => {
@@ -98,7 +110,7 @@ export function SummaryPanel({ videoId }: { videoId: string }) {
               <PanelEmptyState
                 icon={<FileText className="h-7 w-7" />}
                 title={t("summary.emptyTitle")}
-                description={t("summary.emptyDescription")}
+                description={activeJobDescription ?? t("summary.emptyDescription")}
               />
             )}
           </div>

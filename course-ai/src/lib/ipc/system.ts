@@ -48,7 +48,12 @@ export const secrets = {
 };
 
 export const dev = {
-  logs: (): Promise<DevLogEntry[]> => invoke("cmd_get_dev_logs"),
+  logs: (includeBody?: boolean): Promise<DevLogEntry[]> =>
+    includeBody === undefined
+      ? invoke("cmd_get_dev_logs")
+      : invoke("cmd_get_dev_logs", { includeBody }),
+  logDetail: (id: number): Promise<DevLogEntry | null> =>
+    invoke("cmd_get_dev_log_detail", { id }),
   clearLogs: (): Promise<void> => invoke("cmd_clear_dev_logs"),
   // 各档 LLM 调用的累计 token 用量（进程内统计，重启即清空）。
   llmUsage: (): Promise<LlmUsageTotals[]> => invoke("cmd_llm_usage"),

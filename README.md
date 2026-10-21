@@ -1,31 +1,28 @@
 <div align="center">
 
-<img src="course-ai/src-tauri/icons/128x128@2x.png" width="112" alt="CoursePilot 图标">
+<img src="course-ai/src-tauri/icons/128x128@2x.png" width="112" alt="快学 图标">
 
-# CoursePilot
+# 快学
 
 **把课程视频变成真正记得住的东西。**
 
-开源、本地优先的 AI 网课学习工作台：丢进一节课，拿回字幕、笔记、脑图、课件 OCR、练习题，<br>
+本地优先的 AI 网课学习工作台：丢进一节课，拿回字幕、笔记、脑图、课件 OCR、练习题，<br>
 再加上带出处的课程问答和间隔复习。
 
-[![最新版本](https://img.shields.io/github/v/release/wansui976/CoursePilot?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=7c4dff)](https://github.com/wansui976/CoursePilot/releases/latest)
-[![下载量](https://img.shields.io/github/downloads/wansui976/CoursePilot/total?label=%E4%B8%8B%E8%BD%BD&color=2ea44f)](https://github.com/wansui976/CoursePilot/releases)
-[![Stars](https://img.shields.io/github/stars/wansui976/CoursePilot?style=flat&color=f5a623)](https://github.com/wansui976/CoursePilot/stargazers)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 ![平台](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-macOS%20%7C%20Windows%20%7C%20iOS%20%7C%20Android-lightgrey)
 
-[**⬇️ 下载**](https://github.com/wansui976/CoursePilot/releases/latest) · [**🌐 官网**](https://wansui976.github.io/CoursePilot/) · [English](./README_en.md) · [反馈问题](https://github.com/wansui976/CoursePilot/issues)
+[English](./README_en.md)
 
 </div>
 
 <p align="center">
-  <img src="website/screenshots/workbench-overview.webp" alt="CoursePilot 学习工作台：左边看课，右边是 AI 生成的整体摘要、带时间戳的核心要点和章节时间线" width="100%">
+  <img src="website/screenshots/workbench-overview.webp" alt="快学 学习工作台：左边看课，右边是 AI 生成的整体摘要、带时间戳的核心要点和章节时间线" width="100%">
 </p>
 
 一门网课三小时，真正能记住的有多少？
 
-CoursePilot 就是为这个问题而生的。不管是 B 站上的公开课、学校的录屏回放，还是硬盘里囤了好久的培训视频，丢进来就自动走完「转写 → 纠错 → 整理 → 出题」，最后用知识点和间隔复习帮你把它记牢。
+快学 就是为这个问题而生的。不管是 B 站上的公开课、学校的录屏回放，还是硬盘里囤了好久的培训视频，丢进来就自动走完「转写 → 纠错 → 整理 → 出题」，最后用知识点和间隔复习帮你把它记牢。
 
 ## ✨ 亮点
 
@@ -74,14 +71,14 @@ CoursePilot 就是为这个问题而生的。不管是 B 站上的公开课、�
   </tr>
 </table>
 
-<sub>截图里的课程是 B 站公开课「花生十三 · 资料分析」，所有内容均由 CoursePilot 自动生成。</sub>
+<sub>截图里的课程是 B 站公开课「花生十三 · 资料分析」，所有内容均由 快学 自动生成。</sub>
 
 ## 🚀 下载安装
 
 | 平台 | 安装包 | 说明 |
 | --- | --- | --- |
-| macOS（Apple Silicon） | [`.dmg`](https://github.com/wansui976/CoursePilot/releases/latest) | 已内置 ffmpeg、whisper.cpp 等依赖 |
-| Windows（x64） | [`.exe` / `.msi`](https://github.com/wansui976/CoursePilot/releases/latest) | 已内置依赖 |
+| macOS（Apple Silicon） | `.dmg` | 已内置 ffmpeg、whisper.cpp 等依赖 |
+| Windows（x64） | `.exe` / `.msi` | 已内置依赖 |
 | iOS / iPadOS / Android | 即将上架 | 想先试可以从源码构建 |
 
 > [!NOTE]
@@ -159,12 +156,14 @@ CoursePilot 就是为这个问题而生的。不管是 B 站上的公开课、�
 
 语音识别和课件提取并行进行，每一步的进度都能在「处理队列」里看到，哪一步失败都可以单独重跑。
 
+课程页顶部可「预处理本课程」，每个视频旁可单独「预处理 / 继续预处理 / 重试失败项」；课程菜单也提供批量入口。任务加入后留在当前页面，共用最多同时处理 2 节的队列，已完成步骤不会重跑。「预处理详情」按阶段显示结果，字幕完成但章节等资料失败时显示为部分完成；停止后可以继续。
+
 ## 🆚 和在线「AI 视频总结」工具有什么不同？
 
-| | 在线总结工具 | CoursePilot |
+| | 在线总结工具 | 快学 |
 | --- | --- | --- |
 | 资料存在哪 | 服务商的服务器 | 你自己的设备 |
-| 费用 | 订阅制 | 软件免费开源，按量付自己的 API 费用 |
+| 费用 | 订阅制 | 软件免费，按量付自己的 API 费用 |
 | 课件 / 板书 | 通常只看字幕 | 自动截取课件页并 OCR，一起交给 AI |
 | 学完之后 | 一份总结 | 练习题 + 知识点 + FSRS 间隔复习 + 学习面板 |
 | 本地视频 | 往往要先上传 | 直接导入，可以完全离线处理 |
@@ -211,7 +210,7 @@ cd src-tauri && cargo test   # 后端测试
 ├── course-ai/          # Tauri 应用主体
 │   ├── src/            # React 前端
 │   └── src-tauri/      # Rust 后端与桌面壳
-├── website/            # 官网（GitHub Pages）
+├── website/            # 官网
 └── docs/               # 设计文档与实施计划
 ```
 
@@ -259,13 +258,6 @@ cd src-tauri && cargo test   # 后端测试
 - **课程问答需要配 embeddings 吗？** 不需要。问答直接按相关性挑出字幕段落交给大模型；文稿搜索是本地关键词匹配，也不需要额外配置。
 - **阿里云 OCR 和 DashScope 语音识别的凭证能通用吗？** 不能。OCR 用 AccessKey ID / Secret，DashScope 用 API Key，两套别混用。
 - **从备份恢复后 AI 不能用了？** API Key 存在系统钥匙串里、不进备份文件，恢复后需要重新填一次。
-
-## 🤝 参与和支持
-
-- 觉得有用的话，欢迎点一个 ⭐ Star，这是对项目最直接的支持。
-- 遇到 bug 或有功能想法，请到 [Issues](https://github.com/wansui976/CoursePilot/issues) 反馈；也欢迎提 PR。
-
-[![Star History Chart](https://api.star-history.com/svg?repos=wansui976/CoursePilot&type=Date)](https://star-history.com/#wansui976/CoursePilot&Date)
 
 ## License
 

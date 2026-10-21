@@ -1,6 +1,15 @@
 /** 设置分类：路由参数 `/settings/$category` 的取值即这里的键。 */
 import { type ReactNode } from "react";
-import { AudioLines, Bell, FolderCog, Keyboard, Palette, ScanText, Sparkles, Terminal } from "lucide-react";
+import { Terminal } from "lucide-react";
+import {
+  IconBellChime,
+  IconCourseFolio,
+  IconKeyboardJade,
+  IconPaletteSeal,
+  IconScholarAi,
+  IconSlideDeck,
+  IconWaveScroll,
+} from "@/ui/icons/QuickLearningIcons";
 
 export type SettingsCategory =
   | "appearance"
@@ -16,14 +25,14 @@ export const CATEGORY_META: Record<
   SettingsCategory,
   { i18nKey: string; icon: ReactNode; tint: string }
 > = {
-  appearance: { i18nKey: "settings.categories.appearance", icon: <Palette className="h-3.5 w-3.5" />, tint: "#e0568f" },
-  study: { i18nKey: "settings.categories.study", icon: <Bell className="h-3.5 w-3.5" />, tint: "#0ea5e9" },
-  shortcuts: { i18nKey: "settings.categories.shortcuts", icon: <Keyboard className="h-3.5 w-3.5" />, tint: "#10b981" },
-  storage: { i18nKey: "settings.categories.storage", icon: <FolderCog className="h-3.5 w-3.5" />, tint: "#8e8e93" },
-  asr: { i18nKey: "settings.categories.asr", icon: <AudioLines className="h-3.5 w-3.5" />, tint: "#2f6cea" },
-  llm: { i18nKey: "settings.categories.llm", icon: <Sparkles className="h-3.5 w-3.5" />, tint: "#a855f7" },
-  courseware: { i18nKey: "settings.categories.courseware", icon: <ScanText className="h-3.5 w-3.5" />, tint: "#f59e0b" },
-  dev: { i18nKey: "settings.categories.dev", icon: <Terminal className="h-3.5 w-3.5" />, tint: "#64748b" },
+  appearance: { i18nKey: "settings.categories.appearance", icon: <IconPaletteSeal className="h-4 w-4" />, tint: "#235047" },
+  study: { i18nKey: "settings.categories.study", icon: <IconBellChime className="h-4 w-4" />, tint: "#8A4F17" },
+  shortcuts: { i18nKey: "settings.categories.shortcuts", icon: <IconKeyboardJade className="h-4 w-4" />, tint: "#3D6B5E" },
+  storage: { i18nKey: "settings.categories.storage", icon: <IconCourseFolio className="h-4 w-4" />, tint: "#7D5B3F" },
+  asr: { i18nKey: "settings.categories.asr", icon: <IconWaveScroll className="h-4 w-4" />, tint: "#3E5A6E" },
+  llm: { i18nKey: "settings.categories.llm", icon: <IconScholarAi className="h-4 w-4" />, tint: "#563E68" },
+  courseware: { i18nKey: "settings.categories.courseware", icon: <IconSlideDeck className="h-4 w-4" />, tint: "#8A4F17" },
+  dev: { i18nKey: "settings.categories.dev", icon: <Terminal className="h-4 w-4" />, tint: "#5E645D" },
 };
 
 /** 分类的展示顺序。开发者分类只在宿主提供控制台入口时出现。 */

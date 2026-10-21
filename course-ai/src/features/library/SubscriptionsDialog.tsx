@@ -1,11 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { RefreshCw, Rss, Trash2 } from "lucide-react";
+import { RefreshCw, Rss, Trash2, X } from "lucide-react";
 import { ipc } from "@/lib/ipc";
 import { qk } from "@/lib/queryKeys";
 import { humanizeError } from "@/lib/errors";
 import { relativeDay, localDay } from "@/lib/studyStats";
 import { Button } from "@/ui/button";
+import { IconButton } from "@/ui/icon-button";
 import { Modal } from "@/ui/dialog";
 import { ErrorNote } from "@/ui/ErrorNote";
 
@@ -52,6 +53,16 @@ export function SubscriptionsDialog({
       title={t("subscriptions.title", { course: courseName })}
       icon={<Rss className="h-5 w-5" />}
       description={t("subscriptions.description")}
+      headerAction={
+        <IconButton
+          aria-label={t("common.close")}
+          title={t("common.close")}
+          onClick={onClose}
+          className="ca-touch-44 h-8 w-8 rounded-lg text-[var(--text-muted)] hover:bg-[var(--surface-card-hover)] hover:text-[var(--text-strong)]"
+        >
+          <X className="h-4 w-4" />
+        </IconButton>
+      }
     >
       {query.isError && <ErrorNote error={query.error} onRetry={() => void query.refetch()} />}
       {!query.isPending && !query.isError && subscriptions.length === 0 && (
@@ -120,6 +131,11 @@ export function SubscriptionsDialog({
           );
         })}
       </ul>
+      <div className="mt-3 flex justify-end border-t border-[var(--border-faint)] pt-3">
+        <Button variant="outline" size="sm" onClick={onClose}>
+          {t("common.close")}
+        </Button>
+      </div>
     </Modal>
   );
 }

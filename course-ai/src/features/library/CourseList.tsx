@@ -2,6 +2,10 @@ import { confirm as confirmDialog, message as messageDialog } from "@tauri-apps/
 import { queries } from "@/lib/queries";
 import { qk } from "@/lib/queryKeys";
 import { FolderOpen, MoreHorizontal, Pencil, Rss, Trash2 } from "lucide-react";
+import {
+  IconCourseFolio,
+  IconKnowledgeConstellation,
+} from "@/ui/icons/QuickLearningIcons";
 import { SubscriptionsDialog } from "./SubscriptionsDialog";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -38,18 +42,20 @@ export function useCreateCourse() {
   const [creatingCourse, setCreatingCourse] = useState(false);
   const [createError, setCreateError] = useState<Error | null>(null);
 
-  async function createCourse() {
-    if (creatingCourse) return;
+  async function createCourse(): Promise<Course | null> {
+    if (creatingCourse) return null;
     const name = nextCourseName(courses, t);
     try {
       setCreateError(null);
       setCreatingCourse(true);
       const dir = await pickDirectoryPath(["courses", name]);
-      if (!dir) return;
-      await ipc.courses.create(name, dir);
+      if (!dir) return null;
+      const course = await ipc.courses.create(name, dir);
       await queryClient.invalidateQueries({ queryKey: qk.courses() });
+      return course;
     } catch (error) {
       setCreateError(error instanceof Error ? error : new Error(String(error)));
+      return null;
     } finally {
       setCreatingCourse(false);
     }
@@ -66,6 +72,7 @@ export function CourseList({
   onClearSelection,
   queueOpen = false,
   selectedCourseExtra,
+  onPreprocessCourse,
   onTransientCloseChange,
 }: {
   selectedCourseId: string | null;
@@ -76,6 +83,7 @@ export function CourseList({
   queueOpen?: boolean;
   /** 渲染在「选中课程」条目正下方(工作台内联视频列表插槽)。 */
   selectedCourseExtra?: ReactNode;
+  onPreprocessCourse?: (courseId: string) => void;
   /** 窄屏根页把临时菜单纳入系统返回层级；打开时注册关闭函数，收起时注销。 */
   onTransientCloseChange?: (close: (() => void) | null) => void;
 }) {
@@ -313,9 +321,10 @@ export function CourseList({
 
   return (
     <>
-      {courses.map((course) => {
+      {courses.map((course, courseIndex) => {
         // 队列是当前视图时，课程不再算「选中」，避免与队列项同时高亮。
         const selected = course.id === selectedCourseId && !queueOpen;
+        const folioTone = courseIndex % 4;
         if (renamingId === course.id) {
           return (
             <Fragment key={course.id}>
@@ -346,7 +355,8 @@ export function CourseList({
         return (
           <Fragment key={course.id}>
             <div
-              className={`ca-nav-item group relative ${selected ? "active" : ""}`}
+              data-folio={folioTone}
+              className={`ca-nav-item ca-course-folio-item group relative ${selected ? "active" : ""}`}
               style={{ touchAction: "pan-y" }}
               onPointerDown={(event) => startSwipe(course.id, event)}
               onPointerMove={(event) => trackSwipe(course.id, event)}
@@ -358,7 +368,7 @@ export function CourseList({
                 aria-current={selected ? "page" : undefined}
                 className="ca-nav-button"
               >
-                <FolderOpen className="ic h-4 w-4" />
+                <IconCourseFolio className="ic h-4 w-4" />
                 <span className="nm">{course.name}</span>
                 {renderCourseMeta(course)}
               </button>
@@ -431,7 +441,7 @@ export function CourseList({
               aria-label={t("courseList.courseActions")}
               data-course-menu
               className="fixed z-[61] w-40 overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--surface-panel)] py-1 shadow-[var(--shadow-pop)]"
-              style={menuPosition(menuAnchor)}
+              style={menuPosition(menuAnchor, onPreprocessCourse ? 192 : 148)}
               onKeyDown={(event) => {
                 const items = Array.from(
                   event.currentTarget.querySelectorAll<HTMLButtonElement>(
@@ -497,6 +507,20 @@ export function CourseList({
                 <Rss className="h-4 w-4" />
                 {t("courseList.subscriptions")}
               </button>
+              {onPreprocessCourse && (
+                <button
+                  role="menuitem"
+                  tabIndex={-1}
+                  onClick={() => {
+                    closeMenu();
+                    onPreprocessCourse(openCourse.id);
+                  }}
+                  className="ca-touch-44 flex min-h-11 w-full items-center gap-2 px-3 py-2 text-left text-sm text-[var(--text-normal)] hover:bg-[var(--surface-card-hover)]"
+                >
+                  <IconKnowledgeConstellation className="h-4 w-4" />
+                  {t("home.preprocessCourse")}
+                </button>
+              )}
               <button
                 role="menuitem"
                 tabIndex={-1}
@@ -523,13 +547,12 @@ export function CourseList({
 
 // 菜单 fixed 定位：贴触发按钮右下角展开；下方空间不足则向上翻，并夹在视口内。
 const MENU_WIDTH = 160;
-const MENU_HEIGHT_EST = 148;
-function menuPosition(anchor: DOMRect): { left: number; top: number } {
+function menuPosition(anchor: DOMRect, menuHeight: number): { left: number; top: number } {
   const viewportH = typeof window !== "undefined" ? window.innerHeight : 768;
   const left = Math.max(8, anchor.right - MENU_WIDTH);
-  const openUp = anchor.bottom + MENU_HEIGHT_EST > viewportH;
+  const openUp = anchor.bottom + menuHeight > viewportH;
   const top = openUp
-    ? Math.max(8, anchor.top - MENU_HEIGHT_EST)
+    ? Math.max(8, anchor.top - menuHeight)
     : anchor.bottom + 4;
   return { left, top };
 }

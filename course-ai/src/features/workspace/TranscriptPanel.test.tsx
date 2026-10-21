@@ -14,6 +14,12 @@ const { mockIpc } = vi.hoisted(() => ({
     transcripts: {
       list: vi.fn(),
       update: vi.fn(),
+      review: vi.fn(),
+      runReview: vi.fn(),
+    },
+    playbackMarks: {
+      list: vi.fn(),
+      mark: vi.fn(),
     },
     export: {
       subtitles: vi.fn(),
@@ -73,6 +79,10 @@ describe("TranscriptPanel", () => {
     localStorage.clear();
     mockIpc.transcripts.list.mockReset();
     mockIpc.transcripts.update.mockReset();
+    mockIpc.transcripts.review.mockReset().mockResolvedValue(null);
+    mockIpc.transcripts.runReview.mockReset();
+    mockIpc.playbackMarks.list.mockReset().mockResolvedValue([]);
+    mockIpc.playbackMarks.mark.mockReset();
     mockIpc.export.subtitles.mockReset();
     mockIpc.transcripts.list.mockResolvedValue(makeSegments(60));
     mockIpc.srs.addCard.mockReset().mockResolvedValue("m:1");
@@ -214,12 +224,20 @@ describe("TranscriptPanel", () => {
     expect(await screen.findByText("已加入每日复习")).toBeInTheDocument();
   });
 
-  it("uses theme-aware muted text for segment timestamps", async () => {
+  it("seeks to the segment playback position on single-clicking either the prose or timestamp while preserving text selection", async () => {
     renderTranscriptPanel();
 
-    expect(await screen.findByText("00:01")).toHaveClass(
-      "text-[var(--text-muted)]",
-    );
+    const tsBtn = await screen.findByRole("button", { name: "00:01" });
+    expect(tsBtn).toHaveClass("text-[var(--text-muted)]");
+
+    // 单击文稿正文直接跳转到该句视频时间
+    fireEvent.click(screen.getByText("第 1 句文稿内容"));
+    expect(usePlayer.getState().seekRequest?.ms).toBe(1000);
+
+    // 单击另一句时间戳同样跳转
+    const tsBtn2 = await screen.findByRole("button", { name: "00:02" });
+    fireEvent.click(tsBtn2);
+    expect(usePlayer.getState().seekRequest?.ms).toBe(2000);
   });
 
   it("keeps the edit button reachable on touch with a transparent surface", async () => {
@@ -420,7 +438,7 @@ describe("TranscriptPanel", () => {
     });
 
     await waitFor(() => {
-      const raw = localStorage.getItem("course-ai-resume:video-1");
+      const raw = localStorage.getItem("quick-learning-resume:video-1");
       expect(raw).not.toBeNull();
       expect(JSON.parse(raw as string).transcriptScrollTop).toBe(800);
     });
@@ -428,7 +446,7 @@ describe("TranscriptPanel", () => {
 
   it("restores each video's own scroll position when switching without remount", async () => {
     localStorage.setItem(
-      "course-ai-resume:video-2",
+      "quick-learning-resume:video-2",
       JSON.stringify({ transcriptScrollTop: 300 }),
     );
     const { switchVideo } = renderTranscriptPanel();
@@ -447,18 +465,18 @@ describe("TranscriptPanel", () => {
     });
     // 旧视频的位置被正确写回，也没有被新视频的值污染。
     expect(
-      JSON.parse(localStorage.getItem("course-ai-resume:video-1") as string)
+      JSON.parse(localStorage.getItem("quick-learning-resume:video-1") as string)
         .transcriptScrollTop,
     ).toBe(800);
     expect(
-      JSON.parse(localStorage.getItem("course-ai-resume:video-2") as string)
+      JSON.parse(localStorage.getItem("quick-learning-resume:video-2") as string)
         .transcriptScrollTop,
     ).toBe(300);
   });
 
   it("does not immediately replace a restored scroll position with active-row centering", async () => {
     localStorage.setItem(
-      "course-ai-resume:video-1",
+      "quick-learning-resume:video-1",
       JSON.stringify({ transcriptScrollTop: 300 }),
     );
     usePlayer.setState({ currentMs: 21_500 });
@@ -471,7 +489,7 @@ describe("TranscriptPanel", () => {
 
   it("migrates the legacy transcriptTopIndex and clears it after restoring", async () => {
     localStorage.setItem(
-      "course-ai-resume:video-1",
+      "quick-learning-resume:video-1",
       JSON.stringify({ transcriptTopIndex: 30 }),
     );
     renderTranscriptPanel();
@@ -479,7 +497,7 @@ describe("TranscriptPanel", () => {
 
     await waitFor(() => {
       const saved = JSON.parse(
-        localStorage.getItem("course-ai-resume:video-1") as string,
+        localStorage.getItem("quick-learning-resume:video-1") as string,
       );
       // jsdom 无布局，换算出的像素值恒为 0；这里验证迁移发生且旧行号被清零。
       expect(saved.transcriptTopIndex).toBe(0);

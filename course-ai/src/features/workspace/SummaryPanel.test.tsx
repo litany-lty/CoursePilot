@@ -58,11 +58,11 @@ describe("SummaryPanel", () => {
     expect(header).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText("这是整体摘要正文。")).not.toBeInTheDocument();
     // 折叠是全局偏好，写入 localStorage 以便下次保持。
-    expect(localStorage.getItem("course-ai-summary-collapsed")).toBe("1");
+    expect(localStorage.getItem("quick-learning-summary-collapsed")).toBe("1");
   });
 
   it("starts collapsed when the stored preference says so", () => {
-    localStorage.setItem("course-ai-summary-collapsed", "1");
+    localStorage.setItem("quick-learning-summary-collapsed", "1");
     renderSummaryPanel();
 
     expect(screen.getByRole("button", { name: /整体摘要/ })).toHaveAttribute(
@@ -114,12 +114,30 @@ describe("SummaryPanel", () => {
   });
 
   it("keeps a read error visible while the summary is collapsed", async () => {
-    localStorage.setItem("course-ai-summary-collapsed", "1");
+    localStorage.setItem("quick-learning-summary-collapsed", "1");
     mockIpc.ai.getSummary.mockRejectedValueOnce(new Error("折叠时读取失败"));
 
     renderSummaryPanel();
 
     expect(await screen.findByRole("alert")).toHaveTextContent("折叠时读取失败");
     expect(screen.queryByRole("button", { name: "生成" })).not.toBeInTheDocument();
+  });
+
+  it("shows live pipeline progress when summary is empty and a job is running", async () => {
+    const { useJobs } = await import("@/stores/jobs");
+    useJobs.getState().setOne({
+      video_id: "video-1",
+      job_id: "job-1",
+      stage: "asr",
+      status: "running",
+      progress: 0.45,
+      message: null,
+    });
+    mockIpc.ai.getSummary.mockResolvedValueOnce(null);
+
+    renderSummaryPanel();
+
+    expect(await screen.findByText(/语音识别 \(45%\)/)).toBeInTheDocument();
+    useJobs.getState().resetVideo("video-1");
   });
 });

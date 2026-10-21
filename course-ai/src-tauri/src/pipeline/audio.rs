@@ -38,6 +38,18 @@ impl PreparedAudio {
         self.artifacts.push(path.into());
         self
     }
+
+    /// 识别结果已经落库之后再删中间音频。失败或进程被杀掉时保留文件，
+    /// 下次可以从这份音频接着识别，不必重新抽一遍。
+    pub fn cleanup(&self) {
+        for path in &self.artifacts {
+            if let Err(error) = std::fs::remove_file(path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(path = %path.display(), %error, "清理识别用音频失败");
+                }
+            }
+        }
+    }
 }
 
 /// 识别用音频的清理守卫：离开作用域就把中间音频删掉。
@@ -261,23 +273,29 @@ pub async fn extract_audio(video: &Path, out_dir: &Path) -> AppResult<PathBuf> {
     }
     std::fs::create_dir_all(out_dir)?;
     let out = out_dir.join("audio.wav");
+    let tmp_out = out_dir.join(format!("audio.{}.wav", uuid::Uuid::new_v4()));
     let ffmpeg = resolve(&FFMPEG, None)?;
     let output = Command::new(&ffmpeg)
         .kill_on_drop(true)
         .args(["-y", "-i"])
         .arg(video)
         .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "wav"])
-        .arg(&out)
+        .arg(&tmp_out)
         .output()
         .await
-        .map_err(|error| AppError::Pipeline(format!("ffmpeg spawn: {error}")))?;
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&tmp_out);
+            AppError::Pipeline(format!("ffmpeg spawn: {error}"))
+        })?;
     if !output.status.success() {
+        let _ = std::fs::remove_file(&tmp_out);
         return Err(AppError::Pipeline(format!(
             "ffmpeg failed: {}\n{}",
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
+    std::fs::rename(&tmp_out, &out)?;
     Ok(out)
 }
 

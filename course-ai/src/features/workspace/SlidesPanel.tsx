@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
 import { Camera, FileText, Images, ScanText, Square, X } from "lucide-react";
+import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 import { Button } from "@/ui/button";
 import { PanelEmptyState } from "@/ui/empty-state";
 import { ErrorNote } from "@/ui/ErrorNote";
@@ -220,6 +221,34 @@ export function SlidesPanel({ videoId }: { videoId: string }) {
     startingOperations.current.delete(operation);
   }
 
+  async function requestExtract() {
+    if (slides.length > 0) {
+      const ok = await confirmDialog(t("slides.reExtractConfirm"), {
+        title: t("slides.reExtractConfirmTitle"),
+        kind: "warning",
+        okLabel: t("slides.reExtractConfirmAction"),
+        cancelLabel: t("slides.close"),
+      });
+      if (!ok) return;
+    }
+    startExtract();
+  }
+
+  async function requestPagesOcr(force: boolean) {
+    if (force || pending === 0) {
+      const ok = await confirmDialog(t("slides.reRecognizeConfirm"), {
+        title: t("slides.reRecognizeConfirmTitle"),
+        kind: "warning",
+        okLabel: t("slides.reRecognizeConfirmAction"),
+        cancelLabel: t("slides.close"),
+      });
+      if (!ok) return;
+      startPagesOcr(true);
+      return;
+    }
+    startPagesOcr(false);
+  }
+
   function startExtract() {
     if (slidesQuery.isPending || slidesQuery.isError || extractPending || pagesOcrPending) return;
     startOnce("extract", () =>
@@ -302,7 +331,7 @@ export function SlidesPanel({ videoId }: { videoId: string }) {
                 size="sm"
                 variant="ghost"
                 disabled={extractPending}
-                onClick={(event) => startPagesOcr(event.shiftKey)}
+                onClick={(event) => void requestPagesOcr(event.shiftKey || pending === 0)}
                 title={
                   pending === 0
                     ? t("slides.allRecognized")
@@ -363,7 +392,7 @@ export function SlidesPanel({ videoId }: { videoId: string }) {
             <Button
               size="sm"
               disabled={extractPending || pagesOcrPending}
-              onClick={startExtract}
+              onClick={() => void requestExtract()}
               title={t("slides.extractTitle")}
             >
               <Images className="h-3.5 w-3.5" />
@@ -406,6 +435,14 @@ export function SlidesPanel({ videoId }: { videoId: string }) {
           error={handout.error}
           onRetry={() => handout.mutate()}
         />
+      )}
+      {extractState?.status === "success" && (
+        <div
+          role="status"
+          className="mx-3 mb-2 flex-none rounded-md bg-[var(--status-ok-bg)] px-3 py-2 text-xs text-[var(--status-ok)]"
+        >
+          {t("slides.extractDone")}
+        </div>
       )}
       {extractState?.status === "error" && (
         <ErrorNote

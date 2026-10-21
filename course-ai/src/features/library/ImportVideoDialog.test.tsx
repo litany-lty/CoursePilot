@@ -67,6 +67,26 @@ describe("ImportVideoButton", () => {
     addLocalMock.mockResolvedValue(undefined);
   });
 
+  it("opens the import menu when a pending global import request targets the course", () => {
+    isMobileMock.mockReturnValue(true);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <ImportVideoButton courseId="course-1" openRequest={0} />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <ImportVideoButton courseId="course-1" openRequest={1} />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByRole("menu", { name: "导入" })).toBeInTheDocument();
+  });
+
   it("scans a picked folder and opens the batch import checklist (desktop)", async () => {
     isMobileMock.mockReturnValue(false);
     pickDirectoryPathMock.mockResolvedValue("/course/folder");
@@ -114,19 +134,30 @@ describe("ImportVideoButton", () => {
     expect(screen.queryByText("导入整个文件夹")).not.toBeInTheDocument();
   });
 
-  it("passes the picked video's duration into addLocal", async () => {
+  it("passes the picked video's duration into addLocal and triggers onStartProcessing", async () => {
+    const fakeVideo = { id: "v-local-1", course_id: "course-1", title: "clip.mov" };
+    addLocalMock.mockResolvedValueOnce(fakeVideo);
     pickPersistedFileMock.mockResolvedValue({
       path: "/tmp/clip.mov",
       durationMs: 12_345,
     });
+    const onStartProcessing = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
 
-    renderButton();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ImportVideoButton courseId="course-1" onStartProcessing={onStartProcessing} />
+      </QueryClientProvider>,
+    );
     fireEvent.click(screen.getByRole("button", { name: "导入" }));
     fireEvent.click(screen.getByText("上传本地视频 / 音频").closest("button")!);
 
     await waitFor(() =>
       expect(addLocalMock).toHaveBeenCalledWith("course-1", "/tmp/clip.mov", 12_345),
     );
+    await waitFor(() => expect(onStartProcessing).toHaveBeenCalledWith(fakeVideo));
   });
 
   it("opens an announced menu and focuses its first item", async () => {

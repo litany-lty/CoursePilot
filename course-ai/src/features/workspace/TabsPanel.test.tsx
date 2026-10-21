@@ -16,8 +16,9 @@ const transcriptPanel = vi.fn(() => <div>文稿内容</div>);
 vi.mock("./TranscriptPanel", () => ({
   TranscriptPanel: () => transcriptPanel(),
 }));
+const moreStudyPanel = vi.fn((_props: unknown) => <div>更多内容</div>);
 vi.mock("./MoreStudyPanel", () => ({
-  MoreStudyPanel: () => <div>更多内容</div>,
+  MoreStudyPanel: (props: unknown) => moreStudyPanel(props),
 }));
 vi.mock("@/lib/ipc", () => ({
   ipc: {
@@ -30,11 +31,13 @@ vi.mock("@/lib/ipc", () => ({
   },
 }));
 
-function renderPanel() {
+function renderPanel(
+  props: { tabRequest?: Parameters<typeof TabsPanel>[0]["tabRequest"]; onRequestHandled?: () => void } = {},
+) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={queryClient}>
-      <TabsPanel videoId="video-1" />
+      <TabsPanel videoId="video-1" {...props} />
     </QueryClientProvider>,
   );
 }
@@ -55,26 +58,46 @@ describe("TabsPanel", () => {
     await screen.findByText("概览内容");
     // 徽标在空数据下不出声，纯标签文字保持原样。练习已收进「更多」，一级只剩 4 个。
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(
-      ["概览", "文稿", "笔记", "更多"],
+      ["概览", "文稿", "笔记", "工具"],
     );
   });
 
-  it("shows content badges only when data exists", async () => {
+  it("honours a one-off request to open a specific tool view", async () => {
+    const onRequestHandled = vi.fn();
+    renderPanel({
+      tabRequest: { tab: "more", moreView: "quiz", token: 1 },
+      onRequestHandled,
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: /工具/ })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(moreStudyPanel).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        viewRequest: { view: "quiz", token: 1 },
+      }),
+    );
+    expect(onRequestHandled).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps primary study tabs clean without dot or numeric badges", async () => {
     vi.mocked(ipc.ai.getQuiz).mockResolvedValue(
       JSON.stringify([{ stem: "题目一" }, { stem: "" }, { options: "坏题" }]) as never,
     );
     vi.mocked(ipc.ai.getNotes).mockResolvedValue("# 我的笔记") as never;
+    vi.mocked(ipc.ai.getSummary).mockResolvedValue("# 摘要") as never;
 
     renderPanel();
+    await screen.findByText("概览内容");
 
     const tabs = screen.getAllByRole("tab");
-    // 练习题数挂在「更多」上、笔记圆点；概览（无摘要/章节）与文稿不亮。
-    await waitFor(() =>
-      expect(screen.getByRole("tab", { name: /更多/ })).toHaveTextContent("1"),
-    );
-    expect(tabs[0].querySelector(".rounded-full")).toBeNull();
-    expect(tabs[1].querySelector(".rounded-full")).toBeNull();
-    expect(tabs[2].querySelector(".rounded-full")).not.toBeNull();
+    for (const tab of tabs) {
+      expect(tab.querySelector(".rounded-full")).toBeNull();
+    }
+    expect(tabs.map((tab) => tab.textContent)).toEqual(["概览", "文稿", "笔记", "工具"]);
   });
 
   it("switches tabs with number keys 1-4", async () => {
@@ -88,14 +111,14 @@ describe("TabsPanel", () => {
     );
 
     fireEvent.keyDown(document.body, { key: "4" });
-    expect(screen.getByRole("tab", { name: "更多" })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: "工具" })).toHaveAttribute(
       "data-state",
       "active",
     );
 
     // 练习并入更多后 5 已不是有效档位，保持当前 tab 不动。
     fireEvent.keyDown(document.body, { key: "5" });
-    expect(screen.getByRole("tab", { name: "更多" })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: "工具" })).toHaveAttribute(
       "data-state",
       "active",
     );
@@ -103,12 +126,12 @@ describe("TabsPanel", () => {
 
   it("lands legacy quiz-tab resume state on 更多", () => {
     localStorage.setItem(
-      "course-ai-resume:video-1",
+      "quick-learning-resume:video-1",
       JSON.stringify({ activeTab: "quiz" }),
     );
     renderPanel();
 
-    expect(screen.getByRole("tab", { name: "更多" })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: "工具" })).toHaveAttribute(
       "data-state",
       "active",
     );
@@ -154,11 +177,11 @@ describe("TabsPanel", () => {
 
   it("loads the next video's active tab and drops panels visited by the previous video", async () => {
     localStorage.setItem(
-      "course-ai-resume:video-1",
+      "quick-learning-resume:video-1",
       JSON.stringify({ activeTab: "transcript" }),
     );
     localStorage.setItem(
-      "course-ai-resume:video-2",
+      "quick-learning-resume:video-2",
       JSON.stringify({ activeTab: "notes" }),
     );
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -177,7 +200,7 @@ describe("TabsPanel", () => {
       "data-study-tab",
       "transcript",
     );
-    fireEvent.click(screen.getByRole("tab", { name: "更多" }));
+    fireEvent.click(screen.getByRole("tab", { name: "工具" }));
     expect(await screen.findByText("更多内容")).toBeInTheDocument();
 
     rerender(
@@ -197,10 +220,7 @@ describe("TabsPanel", () => {
 
   it("does not rerender an opened transcript when its parent updates with the same video", async () => {
     const { rerender } = renderPanel();
-    // 先等徽标查询 settle：徽标数据到达会让 TabsPanel 内部重渲染一次，
-    // 与「父组件用相同 videoId 重渲染」是两回事——后者由 memo 挡住。
     await screen.findByText("概览内容");
-    await waitFor(() => expect(ipc.ai.getQuiz).toHaveBeenCalled());
 
     fireEvent.click(screen.getByRole("tab", { name: "文稿" }));
     await screen.findByText("文稿内容");

@@ -14,7 +14,7 @@ const SQLITE_MIME = "application/vnd.sqlite3";
 function suggestedBackupName(now = new Date()): string {
   const part = (value: number) => String(value).padStart(2, "0");
   return [
-    "CoursePilot-backup-",
+    "快学-backup-",
     now.getFullYear(),
     part(now.getMonth() + 1),
     part(now.getDate()),
@@ -84,7 +84,7 @@ export function DatabaseBackupAction() {
     try {
       const picked = await pickPersistedFile({
         category: "database-restore-imports",
-        fallbackName: `CoursePilot-restore-${Date.now()}.db`,
+        fallbackName: `快学-restore-${Date.now()}.db`,
         filters: [{ name: t("backup.sqliteFilter"), extensions: ["db", "sqlite", "sqlite3"] }],
         prompt: t("backup.restore.pickerPrompt"),
       });

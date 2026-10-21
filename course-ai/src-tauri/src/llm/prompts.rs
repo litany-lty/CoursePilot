@@ -44,7 +44,8 @@ pub fn chapters_request(model: &str, transcript: &str) -> ChatRequest {
          \"start_ms\":整数,\"end_ms\":整数}。要求：\
          1. 章节按时间升序排列，互不重叠；前一章的 end_ms 等于后一章的 start_ms。\
          2. 第一章 start_ms 从视频开头附近开始，最后一章 end_ms 接近视频结尾。\
-         3. start_ms/end_ms 取自字幕里对应句子的毫秒时间，不要凭空编造。\
+         3. 每项都必须包含 start_ms 和 end_ms，不能省略或改名。\
+            从字幕行首的 [mm:ss] 换算为整数毫秒，例如 [01:05] 对应 65000，不要凭空编造。\
          4. 标题要具体，写出该段的主题，避免「介绍」「内容」这类空泛词。",
     )
 }
@@ -252,6 +253,11 @@ pub fn transcript_correction_request(model: &str, batch_json: &str) -> ChatReque
              例如「额、呃、嗯、啊、哦、那个、这个、就是、然后然后、对吧、是吧、对不对、\
              你知道吧、呢、嘛、啦」等；但只删纯语气/填充词，凡有实际含义的字词一律保留，\
              不要改变原意，疑问句末尾真正表疑问的「吗/呢」要保留。\
+             说话人自己改口时例外：只保留改口后的说法，删掉被否定的那半句。\
+             例如「三点，不对，四点」只留「四点」；「甲，说错了，是乙」只留「乙」。\
+             改口信号包括：不对、不是、说错了、应该是、改成、更正一下。\
+             改口如果落在相邻两段，前一段用 replacedtext 给空串删掉被否定的内容，\
+             后一段只留最终说法。不要把后一段的字搬进前一段。\
              不要添加原文没有的标点符号：字幕本来就按时间分段，加标点只会让画面更碎。\
              把零碎、粘连或断错的口语文本理顺成通顺的句子，首字不丢；\
              但每段只在本段内纠正，不要跨段搬移文字、不要合并或拆分分段。\
@@ -271,7 +277,8 @@ pub fn transcript_correction_request(model: &str, batch_json: &str) -> ChatReque
              每条的 from 各自独立、互不重叠，且都按**原文**来写（不要按改完之后的样子写）。\
              只有当整段几乎全要重写（比如断句整体重排）时才改用\
              {\"id\":<原 id>,\"replacedtext\":\"整段纠正后的文本\"}；\
-             若整段都是无实义语气词，用 replacedtext 给空串 \"\" 表示删除整段。\
+             若整段只是口头禅、过渡词或课堂互动确认（如「那么」「对吧」「是不是」「听懂了吗」），\
+             请保留该段原词，不要把整段置为空串 \"\" 删除，交由后续无用段落加速播放处理。\
              同一段不要同时给这两种形式。\
              不要输出 start_ms、end_ms、originaltext 或整段原文。\
              若本批没有需要修改的内容，输出空数组 []。"
@@ -288,6 +295,70 @@ pub fn transcript_correction_request(model: &str, batch_json: &str) -> ChatReque
         tools: Vec::new(),
         label: "correction",
     }
+}
+
+pub fn transcript_topic_request(model: &str, sample: &str) -> ChatRequest {
+    ChatRequest {
+        model: model.to_string(),
+        system: Some(
+            "你在给一整份课程字幕做复查。只输出一个 JSON 对象，不要解释或代码围栏。\
+             字段：topic（这节课在讲什么，不超过 24 字）、content_type（内容类型，\
+             例如课程讲解、访谈、操作演示、讲座，不超过 8 字）。\
+             只根据字幕判断，不要编造字幕里没有的主题。"
+                .into(),
+        ),
+        cacheable_context: None,
+        messages: vec![ChatMessage::user(format!(
+            "根据下面抽样的字幕，确认主题和类型：\n{sample}"
+        ))],
+        temperature: 0.1,
+        tools: Vec::new(),
+        label: "transcript-topic",
+    }
+}
+
+pub fn transcript_terms_request(model: &str, topic: &str, content_type: &str, sample: &str) -> ChatRequest {
+    ChatRequest {
+        model: model.to_string(),
+        system: Some(
+            "你在提取这节课的专业词，并找出字幕里可能听错的写法。只输出 JSON 数组，不要解释或代码围栏。\
+             每项 {\"canonical\":\"标准写法\",\"aliases\":[\"听错的写法\"]}。\
+             canonical 必须是这门课里真实出现或明显该用的术语。\
+             aliases 只放至少两个字、和标准写法不同、像是识别错误的写法，不要放普通词。\
+             没有把握的别名不要写。最多 40 项。"
+                .into(),
+        ),
+        cacheable_context: None,
+        messages: vec![ChatMessage::user(format!(
+            "主题：{topic}\n类型：{content_type}\n字幕抽样：\n{sample}"
+        ))],
+        temperature: 0.1,
+        tools: Vec::new(),
+        label: "transcript-terms",
+    }
+}
+
+pub fn transcript_coherence_request(
+    model: &str,
+    topic: &str,
+    content_type: &str,
+    glossary: &str,
+    batch_json: &str,
+) -> ChatRequest {
+    let mut req = transcript_correction_request(model, batch_json);
+    req.label = "transcript-coherence";
+    req.system = Some(format!(
+        "你在做整篇字幕复查的最后一步，只输出 JSON 数组，格式与字幕纠错相同。\
+         主题：{topic}。类型：{content_type}。\
+         专业词以这份词表为准，只把已经确认的错误写法改成标准写法：{glossary}。\
+         另外只修前后接不上、半句被截断的地方。\
+         不要再删语气词，不要润色成书面语，不要补充没说过的内容，不要跨段搬字，不要合并分段。\
+         没有这些问题时输出空数组 []。\
+         输出优先用 {{\"id\":<原 id>,\"from\":\"原文片段\",\"to\":\"改成什么\"}}，\
+         from 必须是该段原文里一字不差且只出现一次的一小截。\
+         整段几乎都接不上时才用 {{\"id\":<原 id>,\"replacedtext\":\"整段纠正后的文本\"}}。"
+    ));
+    req
 }
 
 #[cfg(test)]
@@ -391,6 +462,14 @@ mod tests {
         // 整段重写留作例外，不是默认。
         assert!(system.contains("只有当整段几乎全要重写"));
         assert!(user.contains("不要回原文整段"));
+    }
+
+    #[test]
+    fn transcript_correction_prompt_keeps_only_the_speakers_revision() {
+        let system = transcript_correction_request("m", "[]").system.unwrap();
+        assert!(system.contains("三点，不对，四点"));
+        assert!(system.contains("只保留改口后的说法"));
+        assert!(system.contains("不要把后一段的字搬进前一段"));
     }
 
     #[test]

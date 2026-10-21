@@ -243,6 +243,24 @@ describe("Controls narrow-screen menu", () => {
     expect(screen.queryByRole("button", { name: "更多" })).not.toBeInTheDocument();
   });
 
+  it("compacts dual-rate speed text in medium split-screen so right-side volume and fullscreen never clip", () => {
+    controlsWidth = 650;
+    const { container } = renderControls({
+      rate: 1.25,
+      effectiveRate: 1.5,
+      smartRate: true,
+    });
+    const controls = container.querySelector<HTMLElement>(".ca-player-controls");
+    const speedBtn = screen.getByRole("button", { name: "倍速，当前 1.5x" });
+    const smartRateBtn = screen.getByRole("button", { name: "智能倍速，已开启" });
+
+    expect(controls).toHaveAttribute("data-controls-layout", "full");
+    expect(speedBtn).toHaveTextContent("1.25×→1.5x");
+    expect(speedBtn).toHaveAttribute("title", "基础1.25× · 当前1.5x");
+    expect(smartRateBtn).toHaveTextContent(/^智能倍速$/);
+    expect(screen.getByRole("button", { name: "全屏" })).toBeInTheDocument();
+  });
+
   it("closes the menu that becomes inactive instead of reopening it after another resize", () => {
     controlsWidth = 1_000;
     renderControls();

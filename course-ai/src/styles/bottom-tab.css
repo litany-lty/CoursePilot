@@ -11,8 +11,11 @@
   z-index: var(--z-bottom-tab);
   display: flex;
   align-items: stretch;
-  background: var(--bg-panel);
-  border-top: 1px solid var(--line);
+  background: var(--glass-nav-bg);
+  -webkit-backdrop-filter: var(--glass-blur-nav);
+  backdrop-filter: var(--glass-blur-nav);
+  border-top: 1px solid var(--glass-border-outer);
+  box-shadow: var(--glass-highlight-inner);
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
@@ -71,7 +74,9 @@
   flex: 1;
   display: flex;
   flex-direction: column;
-  background: var(--bg-sidebar);
+  background: var(--glass-nav-bg);
+  -webkit-backdrop-filter: var(--glass-blur-nav);
+  backdrop-filter: var(--glass-blur-nav);
   padding: calc(16px + env(safe-area-inset-top, 0px)) 16px 16px;
 }
 

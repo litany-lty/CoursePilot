@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod factory;
+pub mod jev;
 pub mod keychain;
 pub mod openai;
 pub mod profiles;
@@ -480,11 +481,20 @@ impl Provider {
                 api_key,
                 client,
             } => {
+                let started = std::time::Instant::now();
                 let response = openai::complete(base_url, api_key, client, req).await?;
-                // 端点报了用量才记。没报就什么都不记——把「没报」当成「零消耗」
-                // 会让命中率算出来是假的。
+                let latency_ms = started.elapsed().as_millis() as i64;
+                // 端点报了用量才记 token；未报用量记为 unknown_usage_calls，不伪造 0 token。
                 if let Some(usage) = &response.usage {
-                    crate::usage_log::record(req.label, &req.model, usage);
+                    crate::usage_log::record_with_latency(
+                        req.label,
+                        &req.model,
+                        usage,
+                        latency_ms,
+                        None,
+                    );
+                } else {
+                    crate::usage_log::record_unknown_usage(req.label, &req.model, latency_ms, None);
                 }
                 Ok(response)
             }

@@ -9,12 +9,22 @@ import {
   Check,
   Clock,
   Flame,
+  History,
   Play,
   Share2,
   TrendingDown,
 } from "lucide-react";
 import { ipc, type DueCard } from "@/lib/ipc";
-import { isWatchedThrough, readPlaybackProgress } from "@/lib/playback";
+import {
+  MAX_PLAYBACK_HISTORY,
+  isWatchedThrough,
+  readPlaybackHistory,
+  readPlaybackProgress,
+} from "@/lib/playback";
+import {
+  PlaybackHistoryDialog,
+  type ResolvedPlaybackHistoryItem,
+} from "@/features/library/PlaybackHistoryDialog";
 import { formatCountdown } from "@/lib/time";
 import { displayTitle } from "@/lib/videoTitle";
 import { ErrorNote } from "@/ui/ErrorNote";
@@ -27,6 +37,7 @@ import { buildWeeklyReport } from "@/lib/shareCard/weekly";
 import { saveShareCard, useShareCardLabels } from "@/features/workspace/useShareCard";
 import { DailyGoalDialog } from "./DailyGoalDialog";
 import { ReviewSession } from "./ReviewSession";
+import { useReviewSession } from "@/stores/reviewSession";
 import {
   computeStreak,
   dayMs,
@@ -56,13 +67,13 @@ const HEAT_GAP_PX = 4;
 // 覆盖热力图所需的历史范围（含今天所在周的补位），略放宽。
 const LOOKBACK_DAYS = HEATMAP_MAX_WEEKS * 7 + 7;
 
-// 热力图各强度等级的背景（level 0–4）；用主题主色的不同透明度，深浅主题都成立。
+// 热力图各强度等级的背景（level 0–4）：快学天青五阶釉色（未染宣纸→雾青→淡青→翠青→深松烟青）。
 const HEAT_LEVEL_BG = [
-  "bg-[var(--surface-card-active)]",
-  "bg-primary/30",
-  "bg-primary/50",
-  "bg-primary/75",
-  "bg-primary",
+  "bg-[var(--heat-0)]",
+  "bg-[var(--heat-1)]",
+  "bg-[var(--heat-2)]",
+  "bg-[var(--heat-3)]",
+  "bg-[var(--heat-4)]",
 ];
 
 function weeksForViewport(width: number): number {
@@ -220,6 +231,11 @@ export function Dashboard({
   const heatmapWeeks = useHeatmapWeeks(heatmapBox);
   const queryClient = useQueryClient();
   const [reviewing, setReviewing] = useState(false);
+  // 临时离开的复习会话：牌组与当前卡保存在 store 里，返回时从同一张卡继续。
+  const pausedReview = useReviewSession((s) => s.paused);
+  const resumeRequested = useReviewSession((s) => s.resumeRequested);
+  const consumeResumeRequest = useReviewSession((s) => s.consumeResumeRequest);
+  const clearPausedReview = useReviewSession((s) => s.clear);
   const [activeHeatDay, setActiveHeatDay] = useState(today);
   const heatmapRef = useRef<HTMLDivElement>(null);
   // 按薄弱概念复习的目标（打开概念作用域的 ReviewSession）。
@@ -228,6 +244,15 @@ export function Dashboard({
     conceptId: string;
     name: string;
   } | null>(null);
+
+  // 播放器里的「返回复习」：打开对应会话（概念范围则回到概念复习）。
+  useEffect(() => {
+    if (!resumeRequested) return;
+    consumeResumeRequest();
+    if (!pausedReview) return;
+    if (pausedReview.concept) setWeakReview(pausedReview.concept);
+    else setReviewing(true);
+  }, [consumeResumeRequest, pausedReview, resumeRequested]);
 
   const weakQuery = useQuery({
     queryKey: qk.weakConcepts(),
@@ -432,6 +457,73 @@ export function Dashboard({
     return (id: string) => map.get(id) ?? t("dashboard.deletedCourse");
   }, [courses, t]);
 
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const overviewQuery = useQuery({
+    queryKey: qk.courseOverview(),
+    queryFn: () => ipc.courses.overview(),
+    enabled: typeof ipc.courses?.overview === "function",
+  });
+
+  const dashboardHistoryItems = useMemo<ResolvedPlaybackHistoryItem[]>(() => {
+    const localHistory = readPlaybackHistory();
+    const localMap = new Map(localHistory.map((item) => [item.videoId, item]));
+    const progressMap = new Map(progressRows.map((row) => [row.video_id, row]));
+    const overviewVideos = overviewQuery.data ?? [];
+    const seen = new Set<string>();
+    const merged: ResolvedPlaybackHistoryItem[] = [];
+
+    for (const ov of overviewVideos) {
+      const local = localMap.get(ov.id);
+      const prog = progressMap.get(ov.id);
+      const localProg = readPlaybackProgress(ov.id);
+      const posMs = prog?.position_ms ?? ov.position_ms ?? 0;
+      const durMs = prog?.duration_ms ?? ov.duration_ms ?? 0;
+      const ratio =
+        localProg.ratio > 0
+          ? localProg.ratio
+          : durMs > 0
+            ? Math.min(1, Math.max(0, posMs / durMs))
+            : (local?.ratio ?? 0);
+      const positionSec =
+        localProg.positionSec > 0
+          ? localProg.positionSec
+          : posMs > 0
+            ? posMs / 1000
+            : (local?.positionSec ?? 0);
+      const updatedAt = Math.max(local?.updatedAt ?? 0, ov.last_studied_at ?? 0);
+      if (!local && updatedAt === 0 && ratio === 0 && positionSec === 0) continue;
+      seen.add(ov.id);
+      merged.push({
+        courseId: ov.course_id,
+        courseName: nameOf(ov.course_id),
+        videoId: ov.id,
+        videoTitle: ov.title,
+        positionSec,
+        ratio,
+        updatedAt: updatedAt || 1,
+      });
+    }
+
+    for (const row of continueRows) {
+      if (seen.has(row.video_id)) continue;
+      const local = localMap.get(row.video_id);
+      const localProg = readPlaybackProgress(row.video_id);
+      seen.add(row.video_id);
+      merged.push({
+        courseId: row.course_id,
+        courseName: row.course_name,
+        videoId: row.video_id,
+        videoTitle: row.video_title,
+        positionSec: localProg.positionSec || (local?.positionSec ?? 0),
+        ratio: localProg.ratio || (local?.ratio ?? 0),
+        updatedAt: Math.max(local?.updatedAt ?? 0, row.last_ts ?? 0),
+      });
+    }
+
+    merged.sort((a, b) => b.updatedAt - a.updatedAt);
+    return merged.slice(0, MAX_PLAYBACK_HISTORY);
+  }, [continueRows, nameOf, overviewQuery.data, progressRows]);
+
   function retryCourseStats() {
     void Promise.all([
       courseTotalsQuery.refetch(),
@@ -443,22 +535,35 @@ export function Dashboard({
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col bg-[var(--surface-app)] text-[var(--text-normal)]">
+    <div className="flex h-full min-h-0 flex-1 flex-col bg-[var(--glass-reading-mask)] text-[var(--text-normal)]">
       <ViewHeader
         title={t("dashboard.title")}
         onBack={onClose}
         backLabel={t("dashboard.back")}
         actions={
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={shareWeekly.isPending || dailyQuery.isPending}
-            onClick={() => shareWeekly.mutate()}
-            title={t("dashboard.shareWeeklyTitle")}
-          >
-            <Share2 className="h-3.5 w-3.5" />
-            {shareWeekly.isPending ? t("dashboard.shareWeeklyBusy") : t("dashboard.shareWeekly")}
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setHistoryOpen(true)}
+            >
+              <History className="h-3.5 w-3.5" />
+              {t("library.historyButton", { defaultValue: "历史学习记录" })}
+              {dashboardHistoryItems.length > 0 && (
+                <span className="ca-history-count">{dashboardHistoryItems.length}</span>
+              )}
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={shareWeekly.isPending || dailyQuery.isPending}
+              onClick={() => shareWeekly.mutate()}
+              title={t("dashboard.shareWeeklyTitle")}
+            >
+              <Share2 className="h-3.5 w-3.5" />
+              {shareWeekly.isPending ? t("dashboard.shareWeeklyBusy") : t("dashboard.shareWeekly")}
+            </Button>
+          </div>
         }
       />
       {shareWeekly.isError && (
@@ -488,40 +593,32 @@ export function Dashboard({
             <section aria-labelledby="dashboard-continue-title">
               <div
                 id="dashboard-continue-title"
-                className="mb-2 text-sm font-semibold text-[var(--text-strong)]"
+                className="mb-2 text-xs font-semibold tracking-wide text-[var(--text-muted)]"
               >
                 {t("dashboard.continueLearning")}
               </div>
-              <ul className="space-y-2">
+              <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {continueRows.map((row) => {
                   const { positionSec, ratio } = readPlaybackProgress(row.video_id);
                   return (
                     <li key={row.course_id}>
                       <button
                         onClick={() => onResume(row.course_id, row.video_id, positionSec)}
-                        className="group flex w-full items-center gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] px-4 py-3 text-left transition hover:bg-[var(--surface-card-hover)]"
+                        className="group flex w-full items-center gap-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 py-2 text-left transition hover:bg-[var(--surface-card-hover)]"
                       >
-                        <span className="grid h-9 w-9 flex-none place-items-center rounded-lg ca-fill-brand text-[var(--on-accent)] transition-transform group-hover:scale-105">
-                <Play className="h-4 w-4" />
-              </span>
+                        <span className="grid h-7 w-7 flex-none place-items-center rounded-md bg-[var(--accent-weak)] text-[var(--accent-text)] transition-transform group-hover:scale-105">
+                          <Play className="h-3.5 w-3.5 fill-current" />
+                        </span>
                         <div className="min-w-0 flex-1">
-                          <div className="truncate text-sm font-medium text-[var(--text-strong)]">
+                          <div className="truncate text-xs font-medium text-[var(--text-strong)]">
                             {displayTitle(row.video_title)}
                           </div>
-                          <div className="mt-0.5 truncate text-xs text-[var(--text-muted)]">
+                          <div className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]">
                             {row.course_name}
                             {ratio > 0 && t("dashboard.watchedPercent", { percent: Math.round(ratio * 100) })}
                           </div>
-                          {ratio > 0 && (
-                            <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-[var(--surface-card-active)]">
-                              <div
-                                className="ca-fill-grad h-full rounded-full"
-                                style={{ width: `${Math.round(ratio * 100)}%` }}
-                              />
-                            </div>
-                          )}
                         </div>
-                        <span className="flex-none text-xs font-medium text-[var(--text-muted)] transition group-hover:text-[var(--text-strong)]">
+                        <span className="flex-none text-[11px] font-medium text-[var(--accent-text)] transition group-hover:text-[var(--text-strong)]">
                           {ratio > 0 ? t("dashboard.continue") : t("dashboard.start")}
                         </span>
                       </button>
@@ -532,6 +629,29 @@ export function Dashboard({
             </section>
           ) : null}
 
+          {pausedReview && (
+            <button
+              type="button"
+              onClick={() => {
+                if (pausedReview.concept) setWeakReview(pausedReview.concept);
+                else setReviewing(true);
+              }}
+              className="flex w-full items-center gap-3 rounded-xl border border-[var(--accent-text)] bg-[var(--surface-card)] px-4 py-3 text-left transition hover:bg-[var(--surface-card-hover)]"
+            >
+              <span className="grid h-9 w-9 flex-none place-items-center rounded-lg ca-fill-brand text-[var(--on-accent)]">
+                <Brain className="h-5 w-5" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-sm font-medium text-[var(--text-strong)]">
+                  {t("dashboard.resumeReview")}
+                </span>
+                <span className="block text-xs text-[var(--text-muted)]">
+                  {t("dashboard.resumeReviewHint")}
+                </span>
+              </span>
+            </button>
+          )}
+
           {dueCountQuery.isPending ? (
             <Skeleton aria-label={t("common.loading")} className="h-14 w-full rounded-xl" />
           ) : dueCountQuery.isError ? (
@@ -541,7 +661,10 @@ export function Dashboard({
             />
           ) : dueCount > 0 ? (
             <button
-              onClick={() => setReviewing(true)}
+              onClick={() => {
+                clearPausedReview();
+                setReviewing(true);
+              }}
               className="flex w-full items-center gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] px-4 py-3 text-left transition hover:bg-[var(--surface-card-hover)]"
             >
               <span className="grid h-9 w-9 flex-none place-items-center rounded-lg ca-fill-brand text-[var(--on-accent)]">
@@ -866,6 +989,7 @@ export function Dashboard({
 
       {reviewing && (
         <ReviewSession
+          initial={pausedReview && !pausedReview.concept ? pausedReview : undefined}
           onClose={() => setReviewing(false)}
           onJump={(card) => {
             setReviewing(false);
@@ -877,6 +1001,11 @@ export function Dashboard({
       {weakReview && (
         <ReviewSession
           concept={weakReview}
+          initial={
+            pausedReview?.concept?.conceptId === weakReview.conceptId
+              ? pausedReview
+              : undefined
+          }
           onClose={closeWeakReview}
           onJump={(card) => {
             closeWeakReview();
@@ -884,6 +1013,13 @@ export function Dashboard({
           }}
         />
       )}
+
+      <PlaybackHistoryDialog
+        open={historyOpen}
+        items={dashboardHistoryItems}
+        onClose={() => setHistoryOpen(false)}
+        onSelect={onResume}
+      />
     </div>
   );
 }

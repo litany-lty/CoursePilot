@@ -199,6 +199,19 @@ pub fn build_openai_body(req: &ChatRequest) -> Value {
         "messages": messages,
         "temperature": crate::llm::round_temperature(req.temperature),
     });
+    if req.model.to_ascii_lowercase().contains("minimax")
+        && matches!(
+            req.label,
+            "correction"
+                | "transcript-topic"
+                | "transcript-terms"
+                | "digest"
+                | "history_digest"
+                | "query_expansion"
+        )
+    {
+        body["reasoning_effort"] = json!("low");
+    }
     // 不带工具时连字段都不出现：现有那些任务的请求体保持逐字节不变，
     // 既不影响前缀缓存，也不会让某些兼容端点因为多了个空数组而报错。
     if !req.tools.is_empty() {

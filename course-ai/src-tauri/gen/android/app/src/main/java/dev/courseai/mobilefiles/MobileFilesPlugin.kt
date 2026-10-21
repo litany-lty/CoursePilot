@@ -133,7 +133,7 @@ class MobileFilesPlugin(private val activity: Activity) : Plugin(activity) {
             ?.sortedByDescending { oldFile -> oldFile.lastModified() }
             ?.drop(2)
             ?.forEach { oldFile -> oldFile.delete() }
-          val sharedFile = File(shareDir, sanitizeName(source.name, "CoursePilot-backup.db"))
+          val sharedFile = File(shareDir, sanitizeName(source.name, "快学-backup.db"))
           source.copyTo(sharedFile, overwrite = true)
 
           val uri = FileProvider.getUriForFile(

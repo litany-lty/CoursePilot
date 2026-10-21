@@ -1,12 +1,16 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useState } from "react";
-import { queries } from "@/lib/queries";
+import { lazy, memo, Suspense, useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useQuery } from "@tanstack/react-query";
-import { Captions, LayoutGrid, Sparkles, StickyNote } from "lucide-react";
+import {
+  IconBrushNote,
+  IconChapterCompass,
+  IconManuscriptPage,
+  IconScholarToolbox,
+} from "@/ui/icons/QuickLearningIcons";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/ui/tabs";
 import { TextSkeleton } from "@/ui/skeleton";
 import {
   readVideoResumeState,
+  type MoreView,
   type StudyTab,
   writeVideoResumeState,
 } from "@/lib/resumeState";
@@ -35,65 +39,34 @@ const TAB_KEYS: Exclude<StudyTab, "quiz">[] = [
 ];
 type Tab = Exclude<StudyTab, "quiz">;
 
-// 每个 tab 一个图标：下划线 tab 之间靠图标+文字一起辨识，避免面板窄到只剩图标时迷失。
-const TAB_ICONS: Record<Tab, typeof Sparkles> = {
-  overview: Sparkles,
-  transcript: Captions,
-  notes: StickyNote,
-  more: LayoutGrid,
+/** 一次性学习面板跳转请求（如片尾「练习」）；token 变化才生效，避免重挂后重放。 */
+export type StudyTabRequest = {
+  tab: Tab;
+  moreView?: MoreView;
+  token: number;
+};
+
+// 每个 tab 一枚快学专属双调图标（概览=司南罗盘，文稿=朱批书页，笔记=素笺手札，工具=多宝格）
+const TAB_ICONS: Record<Tab, typeof IconChapterCompass> = {
+  overview: IconChapterCompass,
+  transcript: IconManuscriptPage,
+  notes: IconBrushNote,
+  more: IconScholarToolbox,
 };
 
 function PanelFallback() {
   return <TextSkeleton lines={6} />;
 }
 
-/** tab 徽标：「更多」显示练习题数（数字，练习已收进更多），概览/笔记有内容显示圆点。
- *  只亮有内容的 tab——空状态不该挨个 tab 点开才知道哪里什么都没有。
- *  独立成组件的原因：徽标查询状态更新只重渲染自己的 span，不带动整个面板
- *  （尤其已保活的文稿/笔记等重面板）重渲染。 */
-function TabBadge({ tab, videoId }: { tab: Tab; videoId: string }) {
-  const quiz = useQuery({ ...queries.quiz(videoId), staleTime: 60_000 });
-  const notes = useQuery({ ...queries.notes(videoId), staleTime: 60_000 });
-  const summary = useQuery({ ...queries.summary(videoId), staleTime: 60_000 });
-  const chapters = useQuery({ ...queries.chapters(videoId), staleTime: 60_000 });
-
-  // 徽标只数有效题：与 QuizPanel 的 sanitize 同口径的轻量近似（stem 非空即可）。
-  const quizCount = useMemo(() => {
-    if (tab !== "more") return 0;
-    const raw = quiz.data;
-    if (!raw) return 0;
-    try {
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return 0;
-      return parsed.filter(
-        (item) =>
-          item != null &&
-          typeof item.stem === "string" &&
-          item.stem.trim() !== "",
-      ).length;
-    } catch {
-      return 0;
-    }
-  }, [tab, quiz.data]);
-
-  if (tab === "more" && quizCount > 0) {
-    const shown = quizCount > 999 ? "999+" : String(quizCount);
-    return (
-      <span className="ml-1 rounded-full bg-[var(--surface-card-active)] px-1.5 py-px ca-t-2xs font-semibold leading-4 tabular-nums text-[var(--accent-text)]">
-        {shown}
-      </span>
-    );
-  }
-  if (tab === "overview" && (Boolean(summary.data) || (chapters.data?.length ?? 0) > 0)) {
-    return <span aria-hidden="true" className="ml-1 h-1.5 w-1.5 rounded-full bg-[var(--accent-text)]" />;
-  }
-  if (tab === "notes" && Boolean(notes.data?.trim())) {
-    return <span aria-hidden="true" className="ml-1 h-1.5 w-1.5 rounded-full bg-[var(--accent-text)]" />;
-  }
-  return null;
-}
-
-function VideoTabsPanel({ videoId }: { videoId: string }) {
+function VideoTabsPanel({
+  videoId,
+  tabRequest,
+  onRequestHandled,
+}: {
+  videoId: string;
+  tabRequest?: StudyTabRequest;
+  onRequestHandled?: () => void;
+}) {
   const { t } = useTranslation();
   // 存量恢复：练习已并入「更多」，读到旧值 "quiz" 时落到更多并直接定位练习视图。
   const [restored] = useState(() => readVideoResumeState(videoId));
@@ -121,6 +94,13 @@ function VideoTabsPanel({ videoId }: { videoId: string }) {
     },
     [videoId],
   );
+
+  // 一次性跳转请求：例如片尾「练习」直接落到工具 → 练习。
+  useEffect(() => {
+    if (!tabRequest) return;
+    changeTab(tabRequest.tab);
+    onRequestHandled?.();
+  }, [tabRequest, changeTab, onRequestHandled]);
 
   // 数字键 1-4 直接切 tab（播放器快捷键不占数字键，无冲突）。
   useEffect(() => {
@@ -153,6 +133,11 @@ function VideoTabsPanel({ videoId }: { videoId: string }) {
         <MoreStudyPanel
           videoId={videoId}
           initialView={restoredQuizView ? "quiz" : undefined}
+          viewRequest={
+            tabRequest?.tab === "more" && tabRequest.moreView
+              ? { view: tabRequest.moreView, token: tabRequest.token }
+              : undefined
+          }
         />
       ),
     },
@@ -163,7 +148,7 @@ function VideoTabsPanel({ videoId }: { videoId: string }) {
       value={activeTab}
       onValueChange={(value) => changeTab(value as Tab)}
       data-study-tab={activeTab}
-      className="flex h-full flex-col bg-[var(--surface-panel)] text-[var(--text-normal)]"
+      className="flex h-full flex-col bg-transparent text-[var(--text-normal)]"
     >
       {/* 分段控件：macOS 式凹槽轨道 + 选中丸，取代下划线 tab。面板拖窄时轨道横向
           滚动；核心任务保持一级可见，低频资料统一收进「更多」。 */}
@@ -180,7 +165,6 @@ function VideoTabsPanel({ videoId }: { videoId: string }) {
               >
                 <Icon aria-hidden="true" className="h-4 w-4 flex-none" />
                 <span>{t(`studyTab.${tab}`)}</span>
-                <TabBadge tab={tab} videoId={videoId} />
               </TabsTrigger>
             );
           })}
@@ -192,7 +176,7 @@ function VideoTabsPanel({ videoId }: { videoId: string }) {
           value={tab}
           // 访问过即常驻：Radix 在非活动时不再卸载，由 data-[state=inactive]:hidden 隐藏。
           forceMount={visited.has(tab) ? true : undefined}
-          className="ca-tab-content min-h-0 flex-1 overflow-hidden data-[state=inactive]:hidden"
+          className="ca-tab-content min-h-0 flex-1 overflow-hidden bg-[var(--glass-reading-mask)] data-[state=inactive]:hidden"
         >
           {visited.has(tab) ? (
             <Suspense fallback={<PanelFallback />}>{node}</Suspense>
@@ -203,8 +187,23 @@ function VideoTabsPanel({ videoId }: { videoId: string }) {
   );
 }
 
-export const TabsPanel = memo(function TabsPanel({ videoId }: { videoId: string }) {
+export const TabsPanel = memo(function TabsPanel({
+  videoId,
+  tabRequest,
+  onRequestHandled,
+}: {
+  videoId: string;
+  tabRequest?: StudyTabRequest;
+  onRequestHandled?: () => void;
+}) {
   // videoId 是学习现场的边界。换视频时重建内部状态，重新读取该视频保存的
   // activeTab，同时让 visited 只从当前标签开始，避免上一视频的重面板继续保活。
-  return <VideoTabsPanel key={videoId} videoId={videoId} />;
+  return (
+    <VideoTabsPanel
+      key={videoId}
+      videoId={videoId}
+      tabRequest={tabRequest}
+      onRequestHandled={onRequestHandled}
+    />
+  );
 });

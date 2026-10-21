@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-macos:
-    name: Build macOS DMG
+    name: Build macOS DMG (Apple Silicon)
     runs-on: macos-15
 
     steps:
@@ -46,10 +46,10 @@ jobs:
             fi
           elif [[ -f "$notes" ]]; then
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-              --title "CoursePilot ${RELEASE_TAG}" --notes-file "$notes" --verify-tag
+              --title "快学 ${RELEASE_TAG}" --notes-file "$notes" --verify-tag
           else
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-              --title "CoursePilot ${RELEASE_TAG}" --generate-notes --verify-tag
+              --title "快学 ${RELEASE_TAG}" --generate-notes --verify-tag
           fi
 
       - name: Setup pnpm
@@ -72,18 +72,21 @@ jobs:
         working-directory: course-ai
         run: pnpm install --frozen-lockfile
 
+      - name: Require Apple Silicon
+        run: test "$(uname -m)" = "arm64"
+
       - name: Prepare macOS sidecars
         run: ./.github/scripts/prepare-macos-sidecars.sh
 
       - name: Build macOS bundles
         working-directory: course-ai
-        run: pnpm tauri build --bundles app,dmg
+        run: pnpm tauri build --target aarch64-apple-darwin --bundles app,dmg
 
       - name: Upload macOS DMG to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release upload "$RELEASE_TAG" \
-            course-ai/src-tauri/target/release/bundle/dmg/course-ai_*.dmg \
+            course-ai/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*_*.dmg \
             --clobber \
             --repo "$GITHUB_REPOSITORY"
