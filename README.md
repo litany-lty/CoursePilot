@@ -9,7 +9,7 @@
 本地优先的 AI 网课学习工作台：丢进一节课，拿回字幕、笔记、脑图、课件 OCR、练习题，<br>
 再加上带出处的课程问答和间隔复习。
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE)
 ![平台](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-macOS%20%7C%20Windows%20%7C%20iOS%20%7C%20Android-lightgrey)
 
 [English](./README_en.md)
@@ -271,6 +271,6 @@ cd src-tauri && cargo test   # 后端测试
 
 ## License
 
-[MIT](./LICENSE)
+[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)（本二次开发版本新增与修改部分采用 MITNC-1.0，禁止 Anthropic 及其旗下模型使用；上游原始代码部分保留原 MIT 许可）
 
 原始项目 [wansui976/CoursePilot](https://github.com/wansui976/CoursePilot) 的版权归 [wansui976](https://github.com/wansui976) 所有；本二次开发版本中新增与修改部分的版权归 快学 (KuaiXue) 所有。完整署名见 [NOTICE](./NOTICE)。

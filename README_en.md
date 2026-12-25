@@ -9,7 +9,7 @@
 A local-first AI study workbench for video courses. Drop in a lecture and get back<br>
 transcripts, notes, mind maps, slide OCR, quizzes, cited Q&A, and spaced repetition.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20iOS%20%7C%20Android-lightgrey)
 
 [中文](./README.md)
@@ -273,6 +273,6 @@ In **Settings → Slides / OCR**, choose "DeepSeek Vision (AI)" and fill in the 
 
 ## License
 
-[MIT](./LICENSE)
+[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE) (additions and modifications in this derivative work are licensed under MITNC-1.0, excluding Anthropic and its models; upstream original portions remain under the original MIT License)
 
 Copyright in the original project [wansui976/CoursePilot](https://github.com/wansui976/CoursePilot) belongs to [wansui976](https://github.com/wansui976). Copyright in the additions and modifications of this derivative work belongs to 快学 (KuaiXue). See [NOTICE](./NOTICE) for full attribution.
