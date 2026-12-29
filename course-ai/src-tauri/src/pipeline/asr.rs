@@ -1,0 +1,748 @@
+use crate::db::Db;
+use crate::error::{AppError, AppResult};
+use crate::sidecar::{resolve, FFMPEG, WHISPER};
+use serde::{Deserialize, Serialize};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use tokio::process::Command;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WhisperJson {
+    pub transcription: Vec<WhisperSegment>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WhisperSegment {
+    pub text: String,
+    pub offsets: Offsets,
+    #[serde(default)]
+    pub tokens: Vec<TokenObj>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Offsets {
+    pub from: i64,
+    pub to: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TokenObj {
+    pub text: String,
+    pub offsets: Offsets,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TranscriptBackupSegment {
+    segment_idx: i64,
+    start_ms: i64,
+    end_ms: i64,
+    text: String,
+    words_json: String,
+}
+
+/// 通用文稿段：whisper 与字幕共用，写入 transcripts / transcript_backups。
+pub struct StoredSegment {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
+    pub words_json: String,
+}
+
+fn require_segments(segs: &[StoredSegment]) -> AppResult<()> {
+    if segs.is_empty() {
+        return Err(AppError::Pipeline(
+            "refusing to replace transcript with no segments".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn replace_segments_on_connection(
+    connection: &mut sqlx::SqliteConnection,
+    video_id: &str,
+    segs: &[StoredSegment],
+) -> AppResult<()> {
+    sqlx::query("DELETE FROM transcripts WHERE video_id=?")
+        .bind(video_id)
+        .execute(&mut *connection)
+        .await?;
+    for (idx, seg) in segs.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO transcripts(video_id,segment_idx,start_ms,end_ms,text,words_json)
+             VALUES (?,?,?,?,?,?)",
+        )
+        .bind(video_id)
+        .bind(idx as i64)
+        .bind(seg.start_ms)
+        .bind(seg.end_ms)
+        .bind(seg.text.trim())
+        .bind(&seg.words_json)
+        .execute(&mut *connection)
+        .await?;
+    }
+    Ok(())
+}
+
+/// 覆盖式写入 transcripts。删除和全部插入必须作为一个原子替换提交。
+pub async fn store_segments(db: &Db, video_id: &str, segs: &[StoredSegment]) -> AppResult<usize> {
+    require_segments(segs)?;
+    let mut tx = db.pool.begin().await?;
+    replace_segments_on_connection(&mut tx, video_id, segs).await?;
+    tx.commit().await?;
+    Ok(segs.len())
+}
+
+/// 存一份原始文稿快照到 transcript_backups，`source` 区分来源（raw_asr / bilibili_sub）。
+pub async fn store_segments_backup(
+    db: &Db,
+    video_id: &str,
+    source: &str,
+    segs: &[StoredSegment],
+) -> AppResult<()> {
+    let backup: Vec<TranscriptBackupSegment> = segs
+        .iter()
+        .enumerate()
+        .map(|(idx, seg)| TranscriptBackupSegment {
+            segment_idx: idx as i64,
+            start_ms: seg.start_ms,
+            end_ms: seg.end_ms,
+            text: seg.text.trim().to_string(),
+            words_json: seg.words_json.clone(),
+        })
+        .collect();
+    sqlx::query(
+        "INSERT INTO transcript_backups(video_id,source,segments_json,created_at)
+         VALUES (?,?,?,?)",
+    )
+    .bind(video_id)
+    .bind(source)
+    .bind(serde_json::to_string(&backup)?)
+    .bind(chrono::Utc::now().timestamp_millis())
+    .execute(&db.pool)
+    .await?;
+    Ok(())
+}
+
+/// 在同一事务内保存原始快照并替换正式文稿，避免其中一步成功、另一步失败。
+pub async fn store_segments_with_backup(
+    db: &Db,
+    video_id: &str,
+    source: &str,
+    segs: &[StoredSegment],
+) -> AppResult<usize> {
+    require_segments(segs)?;
+    let backup: Vec<TranscriptBackupSegment> = segs
+        .iter()
+        .enumerate()
+        .map(|(idx, seg)| TranscriptBackupSegment {
+            segment_idx: idx as i64,
+            start_ms: seg.start_ms,
+            end_ms: seg.end_ms,
+            text: seg.text.trim().to_string(),
+            words_json: seg.words_json.clone(),
+        })
+        .collect();
+    let mut tx = db.pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO transcript_backups(video_id,source,segments_json,created_at)
+         VALUES (?,?,?,?)",
+    )
+    .bind(video_id)
+    .bind(source)
+    .bind(serde_json::to_string(&backup)?)
+    .bind(chrono::Utc::now().timestamp_millis())
+    .execute(&mut *tx)
+    .await?;
+    replace_segments_on_connection(&mut tx, video_id, segs).await?;
+    tx.commit().await?;
+    Ok(segs.len())
+}
+
+/// 把 whisper JSON 转成通用段（words_json 由 tokens 序列化），并自动切分长段为「一句一行」。
+fn whisper_to_segments(json: &WhisperJson) -> AppResult<Vec<StoredSegment>> {
+    let raw_segs = json
+        .transcription
+        .iter()
+        .map(|segment| -> AppResult<StoredSegment> {
+            let words_json = serde_json::to_string(
+                &segment
+                    .tokens
+                    .iter()
+                    .map(|token| {
+                        serde_json::json!({
+                            "text": token.text,
+                            "from": token.offsets.from,
+                            "to": token.offsets.to,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )?;
+            Ok(StoredSegment {
+                start_ms: segment.offsets.from,
+                end_ms: segment.offsets.to,
+                text: segment.text.trim().to_string(),
+                words_json,
+            })
+        })
+        .collect::<AppResult<Vec<_>>>()?;
+    Ok(crate::commands::transcripts::split_stored_segments(&raw_segs))
+}
+
+pub fn parse_whisper_json(input: &str) -> AppResult<WhisperJson> {
+    serde_json::from_str(input).map_err(AppError::Json)
+}
+
+pub fn is_probably_whisper_model(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() < 4 {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0_u8; 4];
+    if file.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    magic == *b"lmgg" || magic == *b"GGUF"
+}
+
+pub fn validate_whisper_model(path: &Path) -> AppResult<()> {
+    if is_probably_whisper_model(path) {
+        return Ok(());
+    }
+    Err(AppError::Pipeline(format!(
+        "invalid whisper model: {}. Please delete it and download the model again from Settings.",
+        path.display()
+    )))
+}
+
+fn whisper_json_path(audio: &Path) -> PathBuf {
+    let mut path = audio.to_path_buf();
+    let file_name = path.file_name().unwrap().to_string_lossy().to_string() + ".json";
+    path.set_file_name(file_name);
+    path
+}
+
+/// 转写线程数：取机器可用核数（上限 16，避免在超多核机器上线程调度反而拖慢），
+/// 拿不到时退回 whisper-cli 的默认 4。
+fn whisper_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 16))
+        .unwrap_or(4)
+}
+
+/// 播放期间降低本地 Whisper 的 CPU 线程预算（§6.1），优先保障前台视频解码与 UI 帧率。
+pub fn whisper_threads_for_playback(playback_active: bool) -> usize {
+    let base = whisper_threads();
+    if playback_active {
+        (base / 2).max(1)
+    } else {
+        base
+    }
+}
+
+/// 计算本地 Whisper 实时率 `RTF = 活跃识别耗时 / 音频时长`（不含排队等待，§5.5）。
+pub fn compute_whisper_rtf(active_recognition_ms: u128, audio_duration_ms: u128) -> f64 {
+    if audio_duration_ms == 0 {
+        return 0.0;
+    }
+    active_recognition_ms as f64 / audio_duration_ms as f64
+}
+
+pub async fn run_whisper(
+    audio: &Path,
+    model: &Path,
+    language: Option<&str>,
+) -> AppResult<WhisperJson> {
+    validate_whisper_model(model)?;
+    let json_path = whisper_json_path(audio);
+    let _ = std::fs::remove_file(&json_path);
+    let bin = resolve(&WHISPER, None)?;
+    let threads = whisper_threads_for_playback(
+        crate::scheduler::ResourceScheduler::global().is_playback_active(),
+    );
+    let mut command = Command::new(&bin);
+    command
+        .kill_on_drop(true)
+        .args(["-m"])
+        .arg(model)
+        .args(["-f"])
+        .arg(audio)
+        .args(["-oj", "-ojf", "-pp"])
+        // whisper-cli 默认只用 4 线程，多核机器大量算力被闲置。
+        // 非播放态按机器实际核数放开；播放态自动减半让出 CPU 预算。
+        .args(["-t", &threads.to_string()]);
+    if let Some(lang) = language {
+        command.args(["-l", lang]);
+    }
+    let output = command
+        .output()
+        .await
+        .map_err(|error| AppError::Pipeline(format!("whisper spawn: {error}")))?;
+    if !output.status.success() {
+        return Err(AppError::Pipeline(format!(
+            "whisper failed: {}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    parse_whisper_json(&std::fs::read_to_string(&json_path)?)
+}
+
+/// 本地识别的落盘粒度。一段认完就写进缓存，中断后最多重跑这一段。
+pub const WHISPER_CHUNK_SECS: u64 = 300;
+
+/// 把整段音频切成固定时长再逐段识别。已经认完的段从缓存取回，不重新计算。
+/// 在块边界检查前台播放状态并让出调度，同时记录音频切片耗时、活跃识别耗时与 RTF（§5.5, §6.1）。
+pub async fn run_whisper_resumable<F>(
+    db: &Db,
+    video_id: &str,
+    audio: &Path,
+    model: &Path,
+    language: Option<&str>,
+    mut on_progress: F,
+) -> AppResult<WhisperJson>
+where
+    F: FnMut(usize, usize),
+{
+    validate_whisper_model(model)?;
+    let chunk_dir = audio
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("whisper-chunks");
+    let _ = std::fs::remove_dir_all(&chunk_dir);
+    std::fs::create_dir_all(&chunk_dir)?;
+    let split_started = std::time::Instant::now();
+    let chunks = split_wav_chunks(audio, &chunk_dir, WHISPER_CHUNK_SECS).await?;
+    let split_ms = split_started.elapsed().as_millis();
+    let total = chunks.len().max(1);
+    let cache = crate::pipeline::asr_cache::ChunkCache {
+        db,
+        video_id,
+        params: format!(
+            "whisper|{}|{}|{WHISPER_CHUNK_SECS}",
+            model.file_name().and_then(|name| name.to_str()).unwrap_or("model"),
+            language.unwrap_or("auto")
+        ),
+    };
+    let mut parts = Vec::with_capacity(chunks.len());
+    let mut active_recognition_ms: u128 = 0;
+    let mut active_audio_bytes: usize = 0;
+    let mut cached_chunks: usize = 0;
+
+    for (index, chunk) in chunks.iter().enumerate() {
+        if crate::scheduler::ResourceScheduler::global().is_playback_active() {
+            tokio::task::yield_now().await;
+        }
+        let bytes = tokio::fs::read(chunk).await?;
+        let json = if let Some(cached) = cache.get(&bytes).await {
+            cached_chunks += 1;
+            cached
+        } else {
+            let _whisper_permit = crate::scheduler::ResourceScheduler::global()
+                .acquire_whisper()
+                .await;
+            let infer_started = std::time::Instant::now();
+            let recognized = run_whisper(chunk, model, language).await?;
+            active_recognition_ms += infer_started.elapsed().as_millis();
+            active_audio_bytes += bytes.len().saturating_sub(44);
+            cache.put(&bytes, &recognized).await;
+            recognized
+        };
+        parts.push((index, json));
+        on_progress(index + 1, total);
+    }
+    let _ = std::fs::remove_dir_all(&chunk_dir);
+    // 16kHz 16-bit 单声道 PCM = 32 bytes / ms
+    let active_audio_ms = (active_audio_bytes / 32) as u128;
+    let rtf = compute_whisper_rtf(active_recognition_ms, active_audio_ms);
+    tracing::info!(
+        video_id,
+        split_ms,
+        active_recognition_ms,
+        active_audio_ms,
+        rtf,
+        cached_chunks,
+        total_chunks = total,
+        "local whisper resumable recognition finished"
+    );
+    Ok(merge_whisper_chunks(parts, WHISPER_CHUNK_SECS as i64 * 1000))
+}
+
+async fn split_wav_chunks(wav: &Path, out_dir: &Path, chunk_secs: u64) -> AppResult<Vec<PathBuf>> {
+    let ffmpeg = resolve(&FFMPEG, None)?;
+    let pattern = out_dir.join("chunk_%04d.wav");
+    let status = Command::new(&ffmpeg)
+        .kill_on_drop(true)
+        .args(["-y", "-i"])
+        .arg(wav)
+        .args([
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c",
+            "copy",
+            "-f",
+            "segment",
+            "-segment_time",
+            &chunk_secs.to_string(),
+        ])
+        .arg(&pattern)
+        .status()
+        .await
+        .map_err(|error| AppError::Pipeline(format!("ffmpeg segment spawn: {error}")))?;
+    if !status.success() {
+        return Err(AppError::Pipeline(format!(
+            "ffmpeg segment failed: {status}"
+        )));
+    }
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(out_dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("wav") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        return Err(AppError::Pipeline("音频切片后没有得到任何片段".into()));
+    }
+    Ok(files)
+}
+
+pub(crate) fn merge_whisper_chunks(
+    mut parts: Vec<(usize, WhisperJson)>,
+    chunk_ms: i64,
+) -> WhisperJson {
+    parts.sort_by_key(|(index, _)| *index);
+    let mut merged = Vec::new();
+    for (index, json) in parts {
+        let offset = index as i64 * chunk_ms;
+        for mut segment in json.transcription {
+            segment.offsets.from += offset;
+            segment.offsets.to += offset;
+            for token in &mut segment.tokens {
+                token.offsets.from += offset;
+                token.offsets.to += offset;
+            }
+            merged.push(segment);
+        }
+    }
+    merged.sort_by_key(|segment| segment.offsets.from);
+    WhisperJson {
+        transcription: merged,
+    }
+}
+
+pub async fn store_transcripts(db: &Db, video_id: &str, json: &WhisperJson) -> AppResult<usize> {
+    let segs = whisper_to_segments(json)?;
+    store_segments(db, video_id, &segs).await
+}
+
+pub async fn store_transcripts_with_raw_backup(
+    db: &Db,
+    video_id: &str,
+    json: &WhisperJson,
+) -> AppResult<usize> {
+    let segs = whisper_to_segments(json)?;
+    store_segments_with_backup(db, video_id, "raw_asr", &segs).await
+}
+
+pub async fn store_raw_transcript_backup(
+    db: &Db,
+    video_id: &str,
+    json: &WhisperJson,
+) -> AppResult<()> {
+    let segs = whisper_to_segments(json)?;
+    store_segments_backup(db, video_id, "raw_asr", &segs).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::courses::create_course;
+    use crate::commands::videos::add_local_video;
+    use crate::db::Db;
+    use tempfile::tempdir;
+
+    #[test]
+    fn parses_minimal_whisper_json() {
+        let input = r#"{"transcription":[
+            {"text":" Hello","offsets":{"from":0,"to":900},
+             "tokens":[{"text":"Hello","offsets":{"from":0,"to":900}}]},
+            {"text":" world","offsets":{"from":900,"to":1500},"tokens":[]}
+        ]}"#;
+        let json = parse_whisper_json(input).unwrap();
+        assert_eq!(json.transcription.len(), 2);
+        assert_eq!(json.transcription[0].offsets.to, 900);
+        assert_eq!(json.transcription[1].text.trim(), "world");
+    }
+
+    #[tokio::test]
+    async fn rejects_html_model_before_running_whisper() {
+        let dir = tempdir().unwrap();
+        let model = dir.path().join("ggml-base.bin");
+        std::fs::write(&model, b"<!DOCTYPE HTML><html>403 Forbidden</html>").unwrap();
+        let audio = dir.path().join("audio.wav");
+
+        let err = run_whisper(&audio, &model, Some("zh")).await.unwrap_err();
+        assert!(err.to_string().contains("invalid whisper model"));
+    }
+
+    #[test]
+    fn whisper_chunks_keep_their_place_in_the_timeline() {
+        let chunk = |text: &str, from: i64, to: i64| WhisperJson {
+            transcription: vec![WhisperSegment {
+                text: text.into(),
+                offsets: Offsets { from, to },
+                tokens: Vec::new(),
+            }],
+        };
+        let merged = merge_whisper_chunks(
+            vec![(1, chunk("后", 0, 10)), (0, chunk("前", 0, 10))],
+            300_000,
+        );
+        assert_eq!(merged.transcription[0].text, "前");
+        assert_eq!(merged.transcription[0].offsets.from, 0);
+        assert_eq!(merged.transcription[1].text, "后");
+        assert_eq!(merged.transcription[1].offsets.from, 300_000);
+    }
+
+    #[test]
+    fn whisper_threads_is_sane_and_beats_default_cap_when_possible() {
+        let t = whisper_threads();
+        assert!((1..=16).contains(&t));
+        // 至少不应低于在多核机器上的默认 4（单/双核机器除外）。
+        if std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            >= 4
+        {
+            assert!(t >= 4);
+        }
+        let active = whisper_threads_for_playback(true);
+        assert!(active >= 1 && active <= t);
+        if t >= 2 {
+            assert_eq!(active, t / 2);
+        }
+        assert!((compute_whisper_rtf(1500, 3000) - 0.5).abs() < 1e-6);
+        assert_eq!(compute_whisper_rtf(1500, 0), 0.0);
+    }
+
+    #[test]
+    fn whisper_json_path_appends_json_to_audio_file_name() {
+        assert_eq!(
+            whisper_json_path(Path::new("/tmp/course/audio.wav")),
+            PathBuf::from("/tmp/course/audio.wav.json")
+        );
+    }
+
+    #[tokio::test]
+    async fn store_raw_backup_persists_full_asr_snapshot() {
+        let dir = tempdir().unwrap();
+        let db = Db::connect_and_migrate(&dir.path().join("t.db"))
+            .await
+            .unwrap();
+        let course = create_course(&db, "c".into(), dir.path().to_string_lossy().into())
+            .await
+            .unwrap();
+        let vpath = dir.path().join("v.mp4");
+        std::fs::write(&vpath, b"x").unwrap();
+        let video = add_local_video(&db, &course.id, vpath, None).await.unwrap();
+        let json = WhisperJson {
+            transcription: vec![WhisperSegment {
+                text: " 原始结果 ".into(),
+                offsets: Offsets { from: 0, to: 1200 },
+                tokens: vec![TokenObj {
+                    text: "原始结果".into(),
+                    offsets: Offsets { from: 0, to: 1200 },
+                }],
+            }],
+        };
+
+        store_raw_transcript_backup(&db, &video.id, &json)
+            .await
+            .unwrap();
+
+        let row: (String, String) =
+            sqlx::query_as("SELECT source, segments_json FROM transcript_backups WHERE video_id=?")
+                .bind(&video.id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+
+        assert_eq!(row.0, "raw_asr");
+        assert!(row.1.contains("\"start_ms\":0"));
+        assert!(row.1.contains("\"text\":\"原始结果\""));
+    }
+
+    #[tokio::test]
+    async fn store_segments_writes_transcripts_and_backup() {
+        let dir = tempdir().unwrap();
+        let db = Db::connect_and_migrate(&dir.path().join("t.db"))
+            .await
+            .unwrap();
+        let course = create_course(&db, "c".into(), dir.path().to_string_lossy().into())
+            .await
+            .unwrap();
+        let vpath = dir.path().join("v.mp4");
+        std::fs::write(&vpath, b"x").unwrap();
+        let video = add_local_video(&db, &course.id, vpath, None).await.unwrap();
+
+        let segs = vec![StoredSegment {
+            start_ms: 0,
+            end_ms: 1200,
+            text: " 字幕句 ".into(),
+            words_json: "[]".into(),
+        }];
+        let n = store_segments(&db, &video.id, &segs).await.unwrap();
+        store_segments_backup(&db, &video.id, "bilibili_sub", &segs)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+
+        let text: String = sqlx::query_scalar("SELECT text FROM transcripts WHERE video_id=?")
+            .bind(&video.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(text, "字幕句");
+        let source: String =
+            sqlx::query_scalar("SELECT source FROM transcript_backups WHERE video_id=?")
+                .bind(&video.id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(source, "bilibili_sub");
+    }
+
+    #[tokio::test]
+    async fn empty_replacement_keeps_existing_transcript() {
+        let dir = tempdir().unwrap();
+        let db = Db::connect_and_migrate(&dir.path().join("t.db"))
+            .await
+            .unwrap();
+        let course = create_course(&db, "c".into(), dir.path().to_string_lossy().into())
+            .await
+            .unwrap();
+        let vpath = dir.path().join("v.mp4");
+        std::fs::write(&vpath, b"x").unwrap();
+        let video = add_local_video(&db, &course.id, vpath, None).await.unwrap();
+        let old = vec![StoredSegment {
+            start_ms: 0,
+            end_ms: 1_000,
+            text: "old".into(),
+            words_json: "[]".into(),
+        }];
+        store_segments(&db, &video.id, &old).await.unwrap();
+
+        assert!(store_segments_with_backup(&db, &video.id, "raw_asr", &[])
+            .await
+            .is_err());
+
+        let texts: Vec<String> = sqlx::query_scalar(
+            "SELECT text FROM transcripts WHERE video_id=? ORDER BY segment_idx",
+        )
+        .bind(&video.id)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(texts, vec!["old"]);
+        let backups: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM transcript_backups WHERE video_id=?")
+                .bind(&video.id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(backups, 0);
+    }
+
+    #[tokio::test]
+    async fn transcript_and_backup_roll_back_when_replacement_insert_fails() {
+        let dir = tempdir().unwrap();
+        let db = Db::connect_and_migrate(&dir.path().join("t.db"))
+            .await
+            .unwrap();
+        let course = create_course(&db, "c".into(), dir.path().to_string_lossy().into())
+            .await
+            .unwrap();
+        let vpath = dir.path().join("v.mp4");
+        std::fs::write(&vpath, b"x").unwrap();
+        let video = add_local_video(&db, &course.id, vpath, None).await.unwrap();
+        let old = vec![StoredSegment {
+            start_ms: 0,
+            end_ms: 1_000,
+            text: "old".into(),
+            words_json: "[]".into(),
+        }];
+        store_segments(&db, &video.id, &old).await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_second_transcript BEFORE INSERT ON transcripts
+             WHEN NEW.segment_idx=1 BEGIN SELECT RAISE(ABORT, 'test failure'); END",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let replacement = vec![
+            StoredSegment {
+                start_ms: 0,
+                end_ms: 1_000,
+                text: "new one".into(),
+                words_json: "[]".into(),
+            },
+            StoredSegment {
+                start_ms: 1_000,
+                end_ms: 2_000,
+                text: "new two".into(),
+                words_json: "[]".into(),
+            },
+        ];
+
+        assert!(
+            store_segments_with_backup(&db, &video.id, "raw_asr", &replacement)
+                .await
+                .is_err()
+        );
+
+        let texts: Vec<String> = sqlx::query_scalar(
+            "SELECT text FROM transcripts WHERE video_id=? ORDER BY segment_idx",
+        )
+        .bind(&video.id)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(texts, vec!["old"]);
+        let backups: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM transcript_backups WHERE video_id=?")
+                .bind(&video.id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(backups, 0);
+    }
+
+    #[tokio::test]
+    async fn run_whisper_reads_homebrew_fixture_when_available() {
+        let model = Path::new(
+            "/opt/homebrew/Cellar/whisper-cpp/1.8.5/share/whisper-cpp/for-tests-ggml-tiny.bin",
+        );
+        let audio = Path::new("/opt/homebrew/Cellar/whisper-cpp/1.8.5/share/whisper-cpp/jfk.wav");
+        if which::which("whisper-cli").is_err() || !model.is_file() || !audio.is_file() {
+            eprintln!("skipping: no Homebrew whisper-cpp fixture");
+            return;
+        }
+
+        let dir = tempdir().unwrap();
+        let local_audio = dir.path().join("jfk.wav");
+        std::fs::copy(audio, &local_audio).unwrap();
+
+        let json = run_whisper(&local_audio, model, Some("en")).await.unwrap();
+        assert!(json.transcription.len() <= 32);
+        assert!(local_audio.with_file_name("jfk.wav.json").is_file());
+    }
+}

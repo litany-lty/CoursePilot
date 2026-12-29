@@ -1,0 +1,721 @@
+use crate::db::Db;
+use crate::error::{AppError, AppResult};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use tauri::State;
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Db,
+    /// 进行中的问答请求 id → 取消标志。停止生成时置位。
+    pub rag_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    /// 串行化 CloudKit 生命周期切换，避免 stop/start 交错复活原生引擎。
+    pub sync_transition: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl AppState {
+    pub fn new(db: Db) -> Self {
+        Self {
+            db,
+            rag_cancels: Arc::new(Mutex::new(HashMap::new())),
+            sync_transition: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// 登记一个新请求的取消标志并返回它（供流式循环轮询）。
+    pub fn register_cancel(&self, id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.rag_cancels
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), flag.clone());
+        flag
+    }
+
+    /// 同 id 已有任务在跑时返回 None，供调用方避免重复起一趟同样的活
+    /// （黑边探测这种「解码几十秒画面」的活，重复一趟就是白占一份 CPU 和磁盘）。
+    pub fn register_cancel_if_free(&self, id: &str) -> Option<Arc<AtomicBool>> {
+        let mut cancels = self.rag_cancels.lock().unwrap();
+        if cancels.contains_key(id) {
+            return None;
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        cancels.insert(id.to_string(), flag.clone());
+        Some(flag)
+    }
+
+    /// 置位对应请求的取消标志（通用；不存在则忽略）。问答与课程知识分析共用此登记表。
+    pub fn cancel(&self, id: &str) {
+        if let Some(flag) = self.rag_cancels.lock().unwrap().get(id) {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// 置位对应问答请求的取消标志（不存在则忽略）。
+    pub fn cancel_rag(&self, id: &str) {
+        self.cancel(id);
+    }
+
+    /// 请求结束后仅移除自己的登记，避免同 id 的新请求被旧任务收尾误删。
+    pub fn unregister_cancel(&self, id: &str, expected: &Arc<AtomicBool>) {
+        let mut cancels = self.rag_cancels.lock().unwrap();
+        let is_current = cancels
+            .get(id)
+            .map(|flag| Arc::ptr_eq(flag, expected))
+            .unwrap_or(false);
+        if is_current {
+            cancels.remove(id);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Course {
+    pub id: String,
+    pub name: String,
+    pub root_path: String,
+    pub cover_image: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// 课程下的视频数（未删除）。列表查询时聚合，新建时恒为 0。
+    pub video_count: i64,
+}
+
+pub async fn create_course(db: &Db, name: String, root_path: String) -> AppResult<Course> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(AppError::Other("课程名称不能为空".into()));
+    }
+    let now = Utc::now().timestamp_millis();
+    let id = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO courses (id,name,root_path,created_at,updated_at) VALUES (?,?,?,?,?)")
+        .bind(&id)
+        .bind(name)
+        .bind(&root_path)
+        .bind(now)
+        .bind(now)
+        .execute(&db.pool)
+        .await?;
+    crate::source_access::save_bookmark_for_course(db, &id, &root_path).await;
+    Ok(Course {
+        id,
+        name: name.to_string(),
+        root_path,
+        cover_image: None,
+        created_at: now,
+        updated_at: now,
+        video_count: 0,
+    })
+}
+
+pub async fn list_courses(db: &Db) -> AppResult<Vec<Course>> {
+    Ok(sqlx::query_as::<_, Course>(
+        "SELECT c.id,c.name,c.root_path,c.cover_image,c.created_at,c.updated_at,
+                (SELECT COUNT(*) FROM videos v WHERE v.course_id=c.id AND v.deleted_at IS NULL)
+                AS video_count
+         FROM courses c WHERE c.deleted_at IS NULL ORDER BY c.updated_at DESC",
+    )
+    .fetch_all(&db.pool)
+    .await?)
+}
+
+pub async fn ensure_active_course(db: &Db, id: &str) -> AppResult<()> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM courses WHERE id=? AND deleted_at IS NULL)",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    if !exists {
+        return Err(AppError::NotFound(format!("course {id}")));
+    }
+    Ok(())
+}
+
+/// 删除课程：把课程的视频移入回收站（软删除），并软删除课程本身。
+/// 不直接 DELETE 课程行，否则 FK 级联会把回收站里的视频一并硬删除。
+pub async fn delete_course(db: &Db, id: String) -> AppResult<()> {
+    let now = Utc::now().timestamp_millis();
+    let mut tx = db.pool.begin().await?;
+    sqlx::query(
+        "UPDATE videos SET deleted_at=?, trash_changed_at=? WHERE course_id=? AND deleted_at IS NULL",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
+    let result = sqlx::query(
+        "UPDATE courses SET deleted_at=?, trash_changed_at=? WHERE id=? AND deleted_at IS NULL",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Err(AppError::NotFound(format!("course {id}")));
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn rename_course(db: &Db, id: String, name: String) -> AppResult<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(AppError::Other("课程名称不能为空".into()));
+    }
+    let result =
+        sqlx::query("UPDATE courses SET name=?, updated_at=? WHERE id=? AND deleted_at IS NULL")
+            .bind(name)
+            .bind(Utc::now().timestamp_millis())
+            .bind(&id)
+            .execute(&db.pool)
+            .await?;
+    if result.rows_affected() == 0 {
+        return Err(AppError::NotFound(format!("course {id}")));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RelinkResult {
+    pub total: usize,
+    pub relinked: usize,
+    pub ambiguous: Vec<String>,
+    pub missing: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MatchOutcome {
+    Relinked(PathBuf),
+    Ambiguous,
+    Missing,
+}
+
+pub struct VideoKey {
+    pub id: String,
+    pub title: String,
+    pub basename_lower: String,
+}
+
+/// 按文件名（大小写不敏感）把视频对应到扫描出的文件：
+/// 唯一命中 → Relinked(新绝对路径)；命中多份 → Ambiguous；没命中 → Missing。
+pub fn match_videos_to_files(
+    videos: &[VideoKey],
+    scanned: &[PathBuf],
+) -> Vec<(String, MatchOutcome)> {
+    let mut by_name: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for path in scanned {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            by_name
+                .entry(name.to_lowercase())
+                .or_default()
+                .push(path.clone());
+        }
+    }
+    videos
+        .iter()
+        .map(|v| {
+            let outcome = match by_name.get(&v.basename_lower) {
+                Some(paths) if paths.len() == 1 => MatchOutcome::Relinked(paths[0].clone()),
+                Some(_) => MatchOutcome::Ambiguous,
+                None => MatchOutcome::Missing,
+            };
+            (v.id.clone(), outcome)
+        })
+        .collect()
+}
+
+/// 递归收集 root 下所有普通文件的绝对路径。root 不是可读目录 → 报错；
+/// 子目录读不动则跳过（best-effort），不影响整体。
+fn scan_files_recursive(root: &Path) -> AppResult<Vec<PathBuf>> {
+    if !root.is_dir() {
+        return Err(AppError::NotFound(format!(
+            "不是有效目录: {}",
+            root.display()
+        )));
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                stack.push(path);
+            } else if file_type.is_file() {
+                out.push(path);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 把课程根目录改到 new_root，并按文件名把该课程下的视频重连到新位置。
+/// root_path 与命中的 file_path 在同一事务里更新。
+pub async fn relink_course_root(
+    db: &Db,
+    course_id: &str,
+    new_root: String,
+) -> AppResult<RelinkResult> {
+    ensure_active_course(db, course_id).await?;
+    let root = PathBuf::from(&new_root);
+    let scanned = scan_files_recursive(&root)?;
+
+    let videos: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT id, title, file_path FROM videos
+         WHERE course_id=? AND deleted_at IS NULL",
+    )
+    .bind(course_id)
+    .fetch_all(&db.pool)
+    .await?;
+
+    let keys: Vec<VideoKey> = videos
+        .iter()
+        .map(|(id, title, fp)| VideoKey {
+            id: id.clone(),
+            title: title.clone(),
+            basename_lower: Path::new(fp)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_lowercase())
+                .unwrap_or_default(),
+        })
+        .collect();
+
+    let outcomes = match_videos_to_files(&keys, &scanned);
+    let title_of: HashMap<&str, &str> = videos
+        .iter()
+        .map(|(id, t, _)| (id.as_str(), t.as_str()))
+        .collect();
+
+    let now = Utc::now().timestamp_millis();
+    let mut tx = db.pool.begin().await?;
+    let result = sqlx::query(
+        "UPDATE courses SET root_path=?, updated_at=?
+         WHERE id=? AND deleted_at IS NULL",
+    )
+    .bind(&new_root)
+    .bind(now)
+    .bind(course_id)
+    .execute(&mut *tx)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Err(AppError::NotFound(format!("course {course_id}")));
+    }
+
+    let mut relinked = 0usize;
+    let mut relinked_pairs = Vec::new();
+    let mut ambiguous = Vec::new();
+    let mut missing = Vec::new();
+    for (id, outcome) in &outcomes {
+        match outcome {
+            MatchOutcome::Relinked(path) => {
+                let path_str = path.to_string_lossy().to_string();
+                sqlx::query("UPDATE videos SET file_path=? WHERE id=?")
+                    .bind(&path_str)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                relinked_pairs.push((id.clone(), path_str));
+                relinked += 1;
+            }
+            MatchOutcome::Ambiguous => {
+                ambiguous.push(title_of.get(id.as_str()).copied().unwrap_or("").to_string());
+            }
+            MatchOutcome::Missing => {
+                missing.push(title_of.get(id.as_str()).copied().unwrap_or("").to_string());
+            }
+        }
+    }
+    tx.commit().await?;
+    crate::source_access::save_bookmark_for_course(db, course_id, &new_root).await;
+    for (id, path_str) in &relinked_pairs {
+        crate::source_access::clear_blocked_for_video(db, id, path_str).await;
+    }
+
+    Ok(RelinkResult {
+        total: outcomes.len(),
+        relinked,
+        ambiguous,
+        missing,
+    })
+}
+
+#[tauri::command]
+pub async fn cmd_relink_course_root(
+    state: State<'_, AppState>,
+    course_id: String,
+    new_root: String,
+) -> AppResult<RelinkResult> {
+    relink_course_root(&state.db, &course_id, new_root).await
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct CourseOverviewVideo {
+    pub id: String,
+    pub course_id: String,
+    pub title: String,
+    pub order_index: i64,
+    pub duration_ms: Option<i64>,
+    pub position_ms: Option<i64>,
+    pub last_studied_at: Option<i64>,
+}
+
+/// 首页课程概览的轻量聚合查询：一次 SQL 取回所有未删除课程下的视频摘要与播放进度，
+/// 避免首页为每门课分别发起完整的 `cmd_list_videos`（含任务表与字幕表关联）。
+pub async fn course_overview_videos(db: &Db) -> AppResult<Vec<CourseOverviewVideo>> {
+    Ok(sqlx::query_as::<_, CourseOverviewVideo>(
+        "SELECT v.id,
+                v.course_id,
+                v.title,
+                v.order_index,
+                COALESCE(
+                  p.duration_ms,
+                  v.duration_ms,
+                  (SELECT MAX(t.end_ms) FROM transcripts t WHERE t.video_id = v.id)
+                ) AS duration_ms,
+                p.position_ms,
+                NULLIF(
+                  MAX(
+                    COALESCE(p.updated_at, 0),
+                    COALESCE((SELECT MAX(e.ts) FROM study_events e WHERE e.video_id = v.id AND e.kind = 'watch'), 0)
+                  ),
+                  0
+                ) AS last_studied_at
+         FROM videos v
+         JOIN courses c ON c.id = v.course_id AND c.deleted_at IS NULL
+         LEFT JOIN video_progress p ON p.video_id = v.id
+         WHERE v.deleted_at IS NULL
+         ORDER BY v.course_id, v.order_index ASC, v.created_at ASC, v.id ASC",
+    )
+    .fetch_all(&db.pool)
+    .await?)
+}
+
+#[tauri::command]
+pub async fn cmd_course_overview(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<CourseOverviewVideo>> {
+    course_overview_videos(&state.db).await
+}
+
+#[tauri::command]
+pub async fn cmd_create_course(
+    state: State<'_, AppState>,
+    name: String,
+    root_path: String,
+) -> AppResult<Course> {
+    create_course(&state.db, name, root_path).await
+}
+
+#[tauri::command]
+pub async fn cmd_list_courses(state: State<'_, AppState>) -> AppResult<Vec<Course>> {
+    list_courses(&state.db).await
+}
+
+#[tauri::command]
+pub async fn cmd_delete_course(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> AppResult<()> {
+    use tauri::Manager;
+    let video_ids: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM videos WHERE course_id=? AND deleted_at IS NULL")
+            .bind(&id)
+            .fetch_all(&state.db.pool)
+            .await?;
+    let media = app.try_state::<crate::media_server::MediaServer>();
+    for video_id in video_ids {
+        crate::pipeline::cancel_processing(&app, &video_id).await?;
+        if let Some(ref media) = media {
+            media.unregister(&video_id);
+        }
+    }
+    delete_course(&state.db, id).await
+}
+
+#[tauri::command]
+pub async fn cmd_rename_course(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> AppResult<()> {
+    rename_course(&state.db, id, name).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn fresh_db() -> Db {
+        let db_path = crate::db::test_db_path("courses");
+        Db::connect_and_migrate(&db_path).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn register_then_cancel_sets_flag() {
+        use std::sync::atomic::Ordering;
+        let state = AppState::new(fresh_db().await);
+        let flag = state.register_cancel("req-1");
+        assert!(!flag.load(Ordering::SeqCst));
+        state.cancel_rag("req-1");
+        assert!(flag.load(Ordering::SeqCst));
+        state.unregister_cancel("req-1", &flag);
+        // 注销后再取消不 panic、也不影响旧 flag。
+        state.cancel_rag("req-1");
+    }
+
+    #[tokio::test]
+    async fn stale_request_cannot_unregister_new_cancel_flag() {
+        use std::sync::atomic::Ordering;
+        let state = AppState::new(fresh_db().await);
+        let old = state.register_cancel("req-1");
+        let current = state.register_cancel("req-1");
+
+        state.unregister_cancel("req-1", &old);
+        state.cancel_rag("req-1");
+
+        assert!(!old.load(Ordering::SeqCst));
+        assert!(current.load(Ordering::SeqCst));
+        state.unregister_cancel("req-1", &current);
+    }
+
+    #[tokio::test]
+    async fn create_then_list_returns_one() {
+        let db = fresh_db().await;
+        let course = create_course(&db, "申论".into(), "/tmp/shenlun".into())
+            .await
+            .unwrap();
+        let list = list_courses(&db).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, course.id);
+        assert_eq!(list[0].name, "申论");
+        // 新建课程还没有视频，video_count 聚合应为 0。
+        assert_eq!(list[0].video_count, 0);
+    }
+
+    #[tokio::test]
+    async fn create_and_rename_reject_blank_course_names() {
+        let db = fresh_db().await;
+        let err = create_course(&db, "   ".into(), "/tmp/x".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Other(_)));
+
+        let course = create_course(&db, "  旧名  ".into(), "/tmp/x".into())
+            .await
+            .unwrap();
+        let list = list_courses(&db).await.unwrap();
+        assert_eq!(list[0].name, "旧名");
+
+        let err = rename_course(&db, course.id.clone(), "  ".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Other(_)));
+
+        rename_course(&db, course.id, "  新名  ".into())
+            .await
+            .unwrap();
+        let list = list_courses(&db).await.unwrap();
+        assert_eq!(list[0].name, "新名");
+    }
+
+    #[tokio::test]
+    async fn delete_removes_course() {
+        let db = fresh_db().await;
+        let course = create_course(&db, "x".into(), "/tmp/x".into())
+            .await
+            .unwrap();
+        delete_course(&db, course.id).await.unwrap();
+        assert_eq!(list_courses(&db).await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn delete_trashes_videos_and_course_together() {
+        // 复现：删课程后视频进了回收站、课程却还在。删除必须在同一事务里同时软删两者。
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db().await;
+        let course = create_course(&db, "申论".into(), dir.path().to_string_lossy().into())
+            .await
+            .unwrap();
+        let vpath = dir.path().join("a.mp4");
+        std::fs::write(&vpath, b"x").unwrap();
+        let video = crate::commands::videos::add_local_video(&db, &course.id, vpath, None)
+            .await
+            .unwrap();
+
+        delete_course(&db, course.id.clone()).await.unwrap();
+
+        // 课程从活跃列表消失，视频也从活跃列表消失（都进了回收站）。
+        assert!(list_courses(&db).await.unwrap().is_empty());
+        let active = crate::commands::videos::list_videos(&db, &course.id)
+            .await
+            .unwrap();
+        assert!(active.is_empty());
+        // 课程行本身确实被软删了（而不是只在列表层面漏掉）。
+        let deleted: Option<i64> = sqlx::query_scalar("SELECT deleted_at FROM courses WHERE id=?")
+            .bind(&course.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert!(deleted.is_some(), "课程行必须被软删");
+        let v_deleted: Option<i64> = sqlx::query_scalar("SELECT deleted_at FROM videos WHERE id=?")
+            .bind(&video.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert!(v_deleted.is_some(), "视频行必须被软删");
+    }
+
+    #[tokio::test]
+    async fn delete_missing_course_reports_not_found() {
+        let db = fresh_db().await;
+        let err = delete_course(&db, "missing".into()).await.unwrap_err();
+        assert!(matches!(err, AppError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn relink_rejects_deleted_course() {
+        let db = fresh_db().await;
+        let course = create_course(&db, "c".into(), "/tmp/x".into())
+            .await
+            .unwrap();
+        delete_course(&db, course.id.clone()).await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+
+        let err = relink_course_root(&db, &course.id, root.path().to_string_lossy().to_string())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AppError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn rename_updates_course_name() {
+        let db = fresh_db().await;
+        let course = create_course(&db, "旧名".into(), "/tmp/x".into())
+            .await
+            .unwrap();
+        rename_course(&db, course.id.clone(), "新名".into())
+            .await
+            .unwrap();
+        let list = list_courses(&db).await.unwrap();
+        assert_eq!(list[0].name, "新名");
+    }
+
+    #[test]
+    fn matcher_handles_unique_missing_ambiguous_and_case() {
+        let videos = vec![
+            VideoKey {
+                id: "u".into(),
+                title: "u".into(),
+                basename_lower: "a.mp4".into(),
+            },
+            VideoKey {
+                id: "m".into(),
+                title: "m".into(),
+                basename_lower: "b.mp4".into(),
+            },
+            VideoKey {
+                id: "d".into(),
+                title: "d".into(),
+                basename_lower: "c.mp4".into(),
+            },
+            VideoKey {
+                id: "ci".into(),
+                title: "ci".into(),
+                basename_lower: "e.mp4".into(),
+            },
+        ];
+        let scanned = vec![
+            PathBuf::from("/x/a.mp4"),
+            PathBuf::from("/x/c.mp4"),
+            PathBuf::from("/y/c.mp4"),
+            PathBuf::from("/z/E.MP4"),
+        ];
+        let out = match_videos_to_files(&videos, &scanned);
+        let get = |id: &str| out.iter().find(|(i, _)| i == id).unwrap().1.clone();
+        assert_eq!(get("u"), MatchOutcome::Relinked(PathBuf::from("/x/a.mp4")));
+        assert_eq!(get("m"), MatchOutcome::Missing);
+        assert_eq!(get("d"), MatchOutcome::Ambiguous);
+        assert_eq!(get("ci"), MatchOutcome::Relinked(PathBuf::from("/z/E.MP4")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scanner_does_not_follow_directory_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.mp4"), b"x").unwrap();
+        std::os::unix::fs::symlink(tmp.path(), sub.join("loop")).unwrap();
+
+        let files = scan_files_recursive(tmp.path()).unwrap();
+
+        assert_eq!(files, vec![sub.join("a.mp4")]);
+    }
+
+    #[tokio::test]
+    async fn relink_updates_matched_paths_and_root() {
+        let db = fresh_db().await;
+        let course = create_course(&db, "ml".into(), "/old".into())
+            .await
+            .unwrap();
+        for (vid, fp) in [("v1", "/old/a.mp4"), ("v2", "/old/b.mp4")] {
+            sqlx::query(
+                "INSERT INTO videos (id,course_id,title,source_type,file_path,data_dir,created_at)
+                 VALUES (?,?,?,?,?,?,?)",
+            )
+            .bind(vid)
+            .bind(&course.id)
+            .bind(vid)
+            .bind("local")
+            .bind(fp)
+            .bind("/old/.courseai")
+            .bind(0i64)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.mp4"), b"x").unwrap();
+
+        let res = relink_course_root(&db, &course.id, tmp.path().to_string_lossy().to_string())
+            .await
+            .unwrap();
+
+        assert_eq!(res.total, 2);
+        assert_eq!(res.relinked, 1);
+        assert_eq!(res.missing, vec!["v2".to_string()]);
+
+        let a_path: String = sqlx::query_scalar("SELECT file_path FROM videos WHERE id='v1'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(a_path, sub.join("a.mp4").to_string_lossy());
+
+        let root: String = sqlx::query_scalar("SELECT root_path FROM courses WHERE id=?")
+            .bind(&course.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(root, tmp.path().to_string_lossy());
+    }
+}

@@ -1,0 +1,621 @@
+import "@testing-library/jest-dom/vitest";
+import "@/i18n";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, createEvent, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { TranscriptPanel } from "./TranscriptPanel";
+import { useInlineAsk } from "@/stores/inlineAsk";
+import { usePlayer } from "@/stores/player";
+import { useCaptionPrefs } from "@/stores/captionPrefs";
+import type { TranscriptSegment } from "@/lib/types";
+
+const { mockIpc } = vi.hoisted(() => ({
+  mockIpc: {
+    transcripts: {
+      list: vi.fn(),
+      update: vi.fn(),
+      review: vi.fn(),
+      runReview: vi.fn(),
+    },
+    playbackMarks: {
+      list: vi.fn(),
+      mark: vi.fn(),
+    },
+    export: {
+      subtitles: vi.fn(),
+    },
+    srs: {
+      addCard: vi.fn(),
+    },
+    translation: {
+      list: vi.fn(),
+      run: vi.fn(),
+      cancel: vi.fn(),
+    },
+  },
+}));
+
+vi.mock("@/lib/ipc", () => ({ ipc: mockIpc }));
+
+function makeSegments(count: number): TranscriptSegment[] {
+  return Array.from({ length: count }, (_, i) => ({
+    id: i + 1,
+    video_id: "video-1",
+    segment_idx: i,
+    start_ms: (i + 1) * 1_000,
+    end_ms: (i + 1) * 1_000 + 900,
+    text: `第 ${i + 1} 句文稿内容`,
+  }));
+}
+
+// 原生滚动列表：直接渲染即可（不再需要虚拟列表的视口/行高注入）。
+function renderTranscriptPanel(instanceKey = "one") {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false },
+    },
+  });
+
+  const ui = (videoId: string) => (
+    <QueryClientProvider client={queryClient}>
+      <div data-theme="light">
+        <TranscriptPanel key={instanceKey} videoId={videoId} />
+      </div>
+    </QueryClientProvider>
+  );
+  const view = render(ui("video-1"));
+  // 模拟 TabsPanel 保活下的换视频：同一实例仅 prop 变化，不重挂。
+  const switchVideo = (videoId: string) => view.rerender(ui(videoId));
+  return { ...view, switchVideo };
+}
+
+describe("TranscriptPanel", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  beforeEach(() => {
+    localStorage.clear();
+    mockIpc.transcripts.list.mockReset();
+    mockIpc.transcripts.update.mockReset();
+    mockIpc.transcripts.review.mockReset().mockResolvedValue(null);
+    mockIpc.transcripts.runReview.mockReset();
+    mockIpc.playbackMarks.list.mockReset().mockResolvedValue([]);
+    mockIpc.playbackMarks.mark.mockReset();
+    mockIpc.export.subtitles.mockReset();
+    mockIpc.transcripts.list.mockResolvedValue(makeSegments(60));
+    mockIpc.srs.addCard.mockReset().mockResolvedValue("m:1");
+    mockIpc.translation.list.mockReset().mockResolvedValue([]);
+    mockIpc.translation.run.mockReset();
+    mockIpc.translation.cancel.mockReset().mockResolvedValue(undefined);
+    useCaptionPrefs.setState({ mode: "original", lang: "zh" });
+    useInlineAsk.setState({ pending: null });
+    usePlayer.setState({
+      videoId: null,
+      currentMs: 0,
+      durationMs: 0,
+      seekRequest: null,
+      pendingSeek: null,
+    });
+  });
+
+  it("shows a skeleton while the transcript is loading", () => {
+    mockIpc.transcripts.list.mockReturnValue(new Promise(() => {}));
+
+    renderTranscriptPanel("loading");
+
+    expect(screen.getByRole("status", { name: "正在加载文稿" })).toBeInTheDocument();
+    expect(screen.queryByText(/尚无文稿/)).not.toBeInTheDocument();
+  });
+
+  it("shows transcript load errors and retries them", async () => {
+    mockIpc.transcripts.list
+      .mockRejectedValueOnce(new Error("transcript load failed"))
+      .mockResolvedValueOnce(makeSegments(1));
+    renderTranscriptPanel("load-error");
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("transcript load failed");
+    fireEvent.click(screen.getByRole("button", { name: /重试/ }));
+
+    expect(await screen.findByText("第 1 句文稿内容")).toBeInTheDocument();
+    expect(mockIpc.transcripts.list).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows a distinct empty state after an empty transcript loads", async () => {
+    mockIpc.transcripts.list.mockResolvedValue([]);
+
+    renderTranscriptPanel("empty");
+
+    expect(await screen.findByText(/尚无文稿/)).toBeInTheDocument();
+    expect(screen.queryByRole("status", { name: "正在加载文稿" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("offers 问 AI on a selection and dispatches the text with its timestamp", async () => {
+    renderTranscriptPanel("inline-ask");
+    const textEl = await screen.findByText("第 1 句文稿内容");
+
+    // jsdom 选区支持有限：直接 stub getSelection 返回一个落在第 1 行的非折叠选区。
+    const fakeSelection = {
+      isCollapsed: false,
+      anchorNode: textEl.firstChild ?? textEl,
+      toString: () => "第 1 句文稿内容",
+      getRangeAt: () => ({
+        getBoundingClientRect: () => ({ left: 100, width: 40, top: 200 }),
+      }),
+      removeAllRanges: () => {},
+    };
+    vi.spyOn(window, "getSelection").mockReturnValue(
+      fakeSelection as unknown as Selection,
+    );
+
+    fireEvent.mouseUp(screen.getByLabelText("文稿内容滚动区"));
+    fireEvent.click(await screen.findByRole("button", { name: "问 AI" }));
+
+    // 第 1 行 start_ms = 1000。
+    expect(useInlineAsk.getState().pending).toEqual({
+      text: "第 1 句文稿内容",
+      startMs: 1000,
+    });
+  });
+
+  it("closes the selection action layer on Escape and restores focus to the transcript", async () => {
+    renderTranscriptPanel("selection-back");
+    const textEl = await screen.findByText("第 1 句文稿内容");
+    const removeAllRanges = vi.fn();
+    vi.spyOn(window, "getSelection").mockReturnValue({
+      isCollapsed: false,
+      anchorNode: textEl.firstChild ?? textEl,
+      toString: () => "文稿",
+      getRangeAt: () => ({
+        getBoundingClientRect: () => ({ left: 100, width: 20, top: 200 }),
+      }),
+      removeAllRanges,
+    } as unknown as Selection);
+
+    const scroller = screen.getByLabelText("文稿内容滚动区");
+    fireEvent.mouseUp(scroller);
+    const action = await screen.findByRole("button", { name: "问 AI" });
+    const layer = action.closest<HTMLElement>("[data-system-back-layer]");
+    expect(layer).not.toBeNull();
+    expect(action).toHaveFocus();
+
+    const escape = createEvent.keyDown(action, { key: "Escape", cancelable: true });
+    fireEvent(action, escape);
+
+    expect(escape.defaultPrevented).toBe(true);
+    expect(screen.queryByRole("button", { name: "问 AI" })).not.toBeInTheDocument();
+    expect(removeAllRanges).toHaveBeenCalledOnce();
+    await waitFor(() => expect(scroller).toHaveFocus());
+  });
+
+  it("makes a cloze card from a selected term within a sentence", async () => {
+    renderTranscriptPanel("cloze");
+    const textEl = await screen.findByText("第 1 句文稿内容");
+
+    // 选中句中的「文稿」两字（落在第 1 行）。
+    const fakeSelection = {
+      isCollapsed: false,
+      anchorNode: textEl.firstChild ?? textEl,
+      toString: () => "文稿",
+      getRangeAt: () => ({
+        getBoundingClientRect: () => ({ left: 100, width: 20, top: 200 }),
+      }),
+      removeAllRanges: () => {},
+    };
+    vi.spyOn(window, "getSelection").mockReturnValue(
+      fakeSelection as unknown as Selection,
+    );
+
+    fireEvent.mouseUp(screen.getByLabelText("文稿内容滚动区"));
+    fireEvent.click(await screen.findByRole("button", { name: "挖空成卡" }));
+
+    // 所在句挖空、所选词作答案、带该句时间戳（1000）。
+    await waitFor(() =>
+      expect(mockIpc.srs.addCard).toHaveBeenCalledWith(
+        "video-1",
+        "cloze",
+        "第 1 句＿＿＿＿内容",
+        "文稿",
+        1000,
+      ),
+    );
+    expect(await screen.findByText("已加入每日复习")).toBeInTheDocument();
+  });
+
+  it("seeks to the segment playback position on single-clicking either the prose or timestamp while preserving text selection", async () => {
+    renderTranscriptPanel();
+
+    const tsBtn = await screen.findByRole("button", { name: "00:01" });
+    expect(tsBtn).toHaveClass("text-[var(--text-muted)]");
+
+    // 单击文稿正文直接跳转到该句视频时间
+    fireEvent.click(screen.getByText("第 1 句文稿内容"));
+    expect(usePlayer.getState().seekRequest?.ms).toBe(1000);
+
+    // 单击另一句时间戳同样跳转
+    const tsBtn2 = await screen.findByRole("button", { name: "00:02" });
+    fireEvent.click(tsBtn2);
+    expect(usePlayer.getState().seekRequest?.ms).toBe(2000);
+  });
+
+  it("keeps the edit button reachable on touch with a transparent surface", async () => {
+    renderTranscriptPanel();
+    await screen.findByText("00:01");
+
+    // 触屏没有 hover：按钮靠 .ca-transcript-edit 在 pointer:coarse 下强制可见。
+    const editButtons = screen.getAllByRole("button", { name: "编辑这句文稿" });
+    expect(editButtons[0]).toHaveClass(
+      "ca-transcript-edit",
+      "border-transparent",
+      "bg-transparent",
+      "shadow-none",
+      "hover:bg-transparent",
+      "focus-visible:opacity-100",
+    );
+  });
+
+  it("recenters every active sentence even while it is fully visible", async () => {
+    renderTranscriptPanel();
+    await screen.findByText("00:01");
+
+    const scroller = screen.getByLabelText("文稿内容滚动区");
+    const row = scroller.querySelector<HTMLElement>('[data-row="20"]');
+    expect(row).not.toBeNull();
+
+    Object.defineProperty(scroller, "clientHeight", {
+      configurable: true,
+      value: 400,
+    });
+    Object.defineProperty(row, "clientHeight", {
+      configurable: true,
+      value: 30,
+    });
+    scroller.scrollTop = 120;
+    vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue({
+      top: 100,
+      bottom: 500,
+    } as DOMRect);
+    vi.spyOn(row as HTMLElement, "getBoundingClientRect").mockReturnValue({
+      top: 300,
+      bottom: 330,
+    } as DOMRect);
+    const scrollTo = vi.fn();
+    Object.defineProperty(scroller, "scrollTo", {
+      configurable: true,
+      value: scrollTo,
+    });
+
+    // 第 21 句仍完整位于 100-500 的视区内，也应在换句时回到中线。
+    act(() => usePlayer.getState().setCurrentMs(21_500));
+
+    await waitFor(() =>
+      expect(scrollTo).toHaveBeenCalledWith({ top: 135, behavior: "smooth" }),
+    );
+  });
+
+  it("远距离跟随先直接定位，块画出来后按真实位置纠偏", async () => {
+    vi.stubGlobal("matchMedia", () => ({ matches: false }));
+    renderTranscriptPanel("far-jump");
+    await screen.findByText("00:01");
+
+    const scroller = screen.getByLabelText("文稿内容滚动区");
+    const row = scroller.querySelector<HTMLElement>('[data-row="20"]');
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 400 });
+    Object.defineProperty(row, "clientHeight", { configurable: true, value: 30 });
+    scroller.scrollTop = 0;
+    vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue({ top: 100 } as DOMRect);
+    // 第一次量到的是按块估计高度算的位置；块画出来后，同一行的真实位置更靠下。
+    vi.spyOn(row as HTMLElement, "getBoundingClientRect")
+      .mockReturnValueOnce({ top: 3000 } as DOMRect)
+      .mockReturnValue({ top: 3600 } as DOMRect);
+    const scrollTo = vi.fn();
+    Object.defineProperty(scroller, "scrollTo", { configurable: true, value: scrollTo });
+
+    act(() => usePlayer.getState().setCurrentMs(21_500));
+
+    // 估计目标 3000-100-185 = 2715：远跳不走平滑滚动。
+    await waitFor(() =>
+      expect(scrollTo).toHaveBeenCalledWith({ top: 2715, behavior: "auto" }),
+    );
+    // 下一帧按真实位置纠偏：3600-100-185 = 3315（scrollTop 仍为 0，因为 scrollTo 是替身）。
+    await waitFor(() =>
+      expect(scrollTo).toHaveBeenCalledWith({ top: 3315, behavior: "auto" }),
+    );
+    expect(scrollTo).not.toHaveBeenCalledWith(expect.objectContaining({ behavior: "smooth" }));
+  });
+
+  it("recenters without animation when reduced motion is requested", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+    }));
+    renderTranscriptPanel("reduced-motion");
+    await screen.findByText("00:01");
+
+    const scroller = screen.getByLabelText("文稿内容滚动区");
+    const row = scroller.querySelector<HTMLElement>('[data-row="20"]');
+    expect(row).not.toBeNull();
+    Object.defineProperty(scroller, "clientHeight", {
+      configurable: true,
+      value: 400,
+    });
+    Object.defineProperty(row, "clientHeight", {
+      configurable: true,
+      value: 30,
+    });
+    scroller.scrollTop = 120;
+    vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue({ top: 100 } as DOMRect);
+    vi.spyOn(row as HTMLElement, "getBoundingClientRect").mockReturnValue({ top: 300 } as DOMRect);
+    const scrollTo = vi.fn();
+    Object.defineProperty(scroller, "scrollTo", {
+      configurable: true,
+      value: scrollTo,
+    });
+
+    act(() => usePlayer.getState().setCurrentMs(21_500));
+
+    await waitFor(() =>
+      expect(scrollTo).toHaveBeenCalledWith({ top: 135, behavior: "auto" }),
+    );
+  });
+
+  it("surfaces an error when saving a transcript edit fails", async () => {
+    mockIpc.transcripts.update.mockRejectedValue(new Error("db locked"));
+    renderTranscriptPanel();
+    await screen.findByText("00:01");
+
+    fireEvent.click(
+      screen.getAllByRole("button", { name: "编辑这句文稿" })[0],
+    );
+    fireEvent.change(screen.getByLabelText("编辑文稿"), {
+      target: { value: "改过的句子" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /保存/ }));
+
+    // 失败不能无声无息：编辑框内给出错误提示，编辑内容保留。
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(screen.getByLabelText("编辑文稿")).toHaveValue("改过的句子");
+  });
+
+  it("consumes system back without discarding a dirty transcript draft", async () => {
+    renderTranscriptPanel("edit-back");
+    await screen.findByText("00:01");
+
+    const trigger = screen.getAllByRole("button", { name: "编辑这句文稿" })[0];
+    fireEvent.click(trigger);
+    const input = screen.getByLabelText("编辑文稿");
+    fireEvent.change(input, { target: { value: "尚未保存的改动" } });
+    const layer = input.closest<HTMLElement>("[data-system-back-layer]");
+    expect(layer).not.toBeNull();
+    expect(layer).toHaveAttribute("data-system-back-dirty");
+
+    const escape = createEvent.keyDown(layer!, { key: "Escape", cancelable: true });
+    fireEvent(layer!, escape);
+
+    expect(escape.defaultPrevented).toBe(true);
+    expect(screen.getByLabelText("编辑文稿")).toHaveValue("尚未保存的改动");
+    expect(mockIpc.transcripts.update).not.toHaveBeenCalled();
+  });
+
+  it("closes an unchanged transcript edit on Escape and restores its trigger", async () => {
+    renderTranscriptPanel("clean-edit-back");
+    await screen.findByText("00:01");
+
+    const trigger = screen.getAllByRole("button", { name: "编辑这句文稿" })[0];
+    fireEvent.click(trigger);
+    const input = screen.getByLabelText("编辑文稿");
+    const layer = input.closest<HTMLElement>("[data-system-back-layer]");
+    expect(layer).not.toHaveAttribute("data-system-back-dirty");
+
+    fireEvent.keyDown(layer!, { key: "Escape" });
+
+    expect(screen.queryByLabelText("编辑文稿")).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getAllByRole("button", { name: "编辑这句文稿" })[0]).toHaveFocus(),
+    );
+  });
+
+  it("consumes system back while a save is pending and keeps a failed draft retryable", async () => {
+    let rejectUpdate!: (reason: unknown) => void;
+    mockIpc.transcripts.update.mockReturnValueOnce(
+      new Promise<void>((_resolve, reject) => {
+        rejectUpdate = reject;
+      }),
+    );
+    renderTranscriptPanel("edit-pending-back");
+    await screen.findByText("00:01");
+
+    fireEvent.click(screen.getAllByRole("button", { name: "编辑这句文稿" })[0]);
+    const input = screen.getByLabelText("编辑文稿");
+    fireEvent.change(input, { target: { value: "等待保存的改动" } });
+    fireEvent.click(screen.getByRole("button", { name: /保存/ }));
+    const layer = input.closest<HTMLElement>("[data-system-back-layer]");
+    expect(layer).not.toBeNull();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /取消/ })).toBeDisabled(),
+    );
+
+    const escape = createEvent.keyDown(layer!, { key: "Escape", cancelable: true });
+    fireEvent(layer!, escape);
+
+    expect(escape.defaultPrevented).toBe(true);
+    expect(screen.getByLabelText("编辑文稿")).toHaveValue("等待保存的改动");
+
+    await act(async () => rejectUpdate(new Error("db locked")));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("db locked");
+    expect(screen.getByLabelText("编辑文稿")).toHaveValue("等待保存的改动");
+    expect(within(alert).getByRole("button", { name: "重试" })).toBeInTheDocument();
+  });
+
+  it("tags the scroller as theme-heavy so theme switches skip the fade", async () => {
+    renderTranscriptPanel();
+    await screen.findByText("00:01");
+
+    // theme.ts 按 [data-theme-heavy] 判定「重 DOM 在场 → 瞬切」;文稿滚动区必须带此标记。
+    expect(screen.getByLabelText("文稿内容滚动区")).toHaveAttribute("data-theme-heavy");
+  });
+
+  it("persists the transcript scroll position while scrolling", async () => {
+    renderTranscriptPanel();
+    await screen.findByText("00:01");
+    const scroller = screen.getByLabelText("文稿内容滚动区");
+
+    act(() => {
+      scroller.scrollTop = 800;
+      fireEvent.scroll(scroller);
+    });
+
+    await waitFor(() => {
+      const raw = localStorage.getItem("quick-learning-resume:video-1");
+      expect(raw).not.toBeNull();
+      expect(JSON.parse(raw as string).transcriptScrollTop).toBe(800);
+    });
+  });
+
+  it("restores each video's own scroll position when switching without remount", async () => {
+    localStorage.setItem(
+      "quick-learning-resume:video-2",
+      JSON.stringify({ transcriptScrollTop: 300 }),
+    );
+    const { switchVideo } = renderTranscriptPanel();
+    await screen.findByText("00:01");
+    const scroller = screen.getByLabelText("文稿内容滚动区");
+    act(() => {
+      scroller.scrollTop = 800;
+      fireEvent.scroll(scroller);
+    });
+
+    switchVideo("video-2");
+
+    // 新视频恢复自己保存的位置，而不是停留在旧视频的偏移。
+    await waitFor(() => {
+      expect(screen.getByLabelText("文稿内容滚动区").scrollTop).toBe(300);
+    });
+    // 旧视频的位置被正确写回，也没有被新视频的值污染。
+    expect(
+      JSON.parse(localStorage.getItem("quick-learning-resume:video-1") as string)
+        .transcriptScrollTop,
+    ).toBe(800);
+    expect(
+      JSON.parse(localStorage.getItem("quick-learning-resume:video-2") as string)
+        .transcriptScrollTop,
+    ).toBe(300);
+  });
+
+  it("does not immediately replace a restored scroll position with active-row centering", async () => {
+    localStorage.setItem(
+      "quick-learning-resume:video-1",
+      JSON.stringify({ transcriptScrollTop: 300 }),
+    );
+    usePlayer.setState({ currentMs: 21_500 });
+
+    renderTranscriptPanel("restore-before-follow");
+
+    const scroller = await screen.findByLabelText("文稿内容滚动区");
+    await waitFor(() => expect(scroller.scrollTop).toBe(300));
+  });
+
+  it("migrates the legacy transcriptTopIndex and clears it after restoring", async () => {
+    localStorage.setItem(
+      "quick-learning-resume:video-1",
+      JSON.stringify({ transcriptTopIndex: 30 }),
+    );
+    renderTranscriptPanel();
+    await screen.findByText("00:01");
+
+    await waitFor(() => {
+      const saved = JSON.parse(
+        localStorage.getItem("quick-learning-resume:video-1") as string,
+      );
+      // jsdom 无布局，换算出的像素值恒为 0；这里验证迁移发生且旧行号被清零。
+      expect(saved.transcriptTopIndex).toBe(0);
+      expect(saved.transcriptScrollTop).toBeGreaterThanOrEqual(0);
+    });
+  });
+
+  it("toggles follow playback explicitly and reflects the state", async () => {
+    renderTranscriptPanel();
+    await screen.findByText("第 1 句文稿内容");
+
+    const toggle = screen.getByRole("button", { name: /跟随/ });
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("highlights and steps through search matches in the transcript", async () => {
+    renderTranscriptPanel();
+    await screen.findByText("第 1 句文稿内容");
+
+    fireEvent.click(screen.getByRole("button", { name: "搜索文稿" }));
+    const input = screen.getByRole("searchbox", { name: "搜索文稿" });
+    expect(input).toHaveClass("focus:border-[var(--focus-ring)]");
+    // 「文稿内容」命中全部 60 段：能验证跨行步进与取模循环。
+    fireEvent.change(input, { target: { value: "文稿内容" } });
+
+    // 命中行高亮成 mark，且计数从 1/… 开始。
+    await waitFor(() => {
+      expect(screen.getAllByText("文稿内容", { selector: "mark" }).length).toBeGreaterThan(0);
+      expect(screen.getByText(/1\/\d+/)).toBeInTheDocument();
+    });
+
+    // 下一处 → 计数前进。
+    fireEvent.click(screen.getByRole("button", { name: "下一处匹配" }));
+    expect(screen.getByText(/2\/\d+/)).toBeInTheDocument();
+
+    // 上一处 → 退回。
+    fireEvent.click(screen.getByRole("button", { name: "上一处匹配" }));
+    expect(screen.getByText(/1\/\d+/)).toBeInTheDocument();
+  });
+
+  it("marks transcript search as a system-back layer and restores trigger focus on Escape", async () => {
+    renderTranscriptPanel();
+    await screen.findByText("第 1 句文稿内容");
+
+    const trigger = screen.getByRole("button", { name: "搜索文稿" });
+    fireEvent.click(trigger);
+    const input = screen.getByRole("searchbox", { name: "搜索文稿" });
+    expect(input).toHaveFocus();
+    expect(input.closest("[data-system-back-layer]")).toBeInTheDocument();
+
+    fireEvent.keyDown(input, { key: "Escape" });
+
+    expect(screen.queryByRole("searchbox", { name: "搜索文稿" })).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
+  it("translates into the chosen language and switches to bilingual when done", async () => {
+    mockIpc.translation.run.mockImplementation(
+      async (_v: string, _l: string, _id: string, onProgress?: (p: { done: number; total: number }) => void) => {
+        onProgress?.({ done: 40, total: 60 });
+        return 60;
+      },
+    );
+    renderTranscriptPanel();
+    await screen.findByText("第 1 句文稿内容");
+
+    fireEvent.change(screen.getByRole("combobox", { name: "翻译目标语言" }), { target: { value: "en" } });
+    mockIpc.translation.list.mockResolvedValue([{ segment_idx: 0, text: "Line one" }]);
+    fireEvent.click(screen.getByRole("button", { name: "翻译" }));
+
+    await waitFor(() =>
+      expect(mockIpc.translation.run).toHaveBeenCalledWith("video-1", "en", expect.any(String), expect.any(Function)),
+    );
+    await waitFor(() => expect(useCaptionPrefs.getState().mode).toBe("bilingual"));
+    expect(await screen.findByText("Line one")).toBeInTheDocument();
+  });
+
+  it("hides translations in original mode", async () => {
+    mockIpc.translation.list.mockResolvedValue([{ segment_idx: 0, text: "Line one" }]);
+    renderTranscriptPanel();
+    await screen.findByText("第 1 句文稿内容");
+    await waitFor(() => expect(mockIpc.translation.list).toHaveBeenCalled());
+    expect(screen.queryByText("Line one")).not.toBeInTheDocument();
+  });
+});

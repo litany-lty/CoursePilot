@@ -1,0 +1,66 @@
+# OS
+.DS_Store
+Thumbs.db
+
+# Tauri / Rust
+**/target/
+**/.cargo/
+
+# Node
+node_modules/
+.pnpm-store/
+dist/
+dist-ssr/
+
+# Vite
+.vite/
+
+# Editor
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Env / secrets
+.env
+.env.*
+!.env.example
+*.log
+*cookies*.txt
+*Cookies*.txt
+*.p12
+*.pfx
+*.mobileprovision
+*.keystore
+
+# App data
+.courseai/
+
+# Downloaded release sidecars
+course-ai/src-tauri/binaries/*
+!course-ai/src-tauri/binaries/.gitkeep
+
+# Local helper scripts
+course-ai/scripts/*
+# 例外：随仓库分发的 iOS 重装脚本（package.json: pnpm ios:reinstall）
+!course-ai/scripts/reinstall-ios-ipa.sh
+
+# Local Codex/Superpowers scratch state
+**/.superpowers/
+.worktrees/
+
+# Local resume drafts
+CoursePilot-项目简历.md
+
+# Local AI session metadata / scratch
+deepseek.json
+course-ai/src-tauri/.claude/
+
+# Claude Code 本地权限配置（个人、按机器）
+**/.claude/settings.local.json
+
+# 本地验证截图：含个人课程库内容，不对外发布
+docs/evidence/
+
+# 打包产物
+*.ipa
+*.dmg

@@ -1,0 +1,193 @@
+/* .ca-app 作用域令牌，以及交互控件对比度、强调色前景的适配规则。 */
+
+/* UI 重构 reference shell: scoped class names mirror the files in ../UI 重构. */
+/* 别名令牌同时挂在 :root 上：Radix 对话框/复习会话等经 Portal 挂到 body，不在 .ca-app
+   里面——只挂在 .ca-app 上时这些变量在浮层里全是未定义，实色按钮失去底色、
+   color-mix() 整条失效。 */
+:root,
+.ca-app {
+  --accent: #1c3330;
+  --accent-press: #142624;
+  --on-accent: #faf8f3;
+  --on-accent-press: #faf8f3;
+  --accent-weak: #e3efea;
+  --accent-weak-2: #d0e4dc;
+  --accent-text: #235047;
+  --video-accent: #8ac2b4;
+  --color-primary: #1c3330;
+  --color-primary-foreground: #faf8f3;
+  --bg-app: var(--surface-app);
+  --bg-sidebar: var(--surface-sidebar);
+  --bg-panel: var(--surface-panel);
+  --bg-sunken: var(--surface-card-hover);
+  --stage: var(--surface-stage);
+  --text-1: var(--text-strong);
+  --text-2: var(--text-normal);
+  --text-3: var(--text-muted);
+  --text-4: var(--text-faint);
+  --line: var(--border-subtle);
+  --line-soft: var(--border-faint);
+  --line-strong: var(--border-strong);
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --grad-accent: linear-gradient(
+    120deg,
+    var(--accent) 0%,
+    #235047 100%
+  );
+  --grad-brand: linear-gradient(
+    135deg,
+    #1c3330 0%,
+    #235047 100%
+  );
+  /* 播放进度（seek）专用轨道色：温润青瓷亮轨 #8ac2b4 */
+  --grad-video-progress: linear-gradient(
+    90deg,
+    #74b0a1 0%,
+    var(--video-accent) 100%
+  );
+  /* 层级刻度（从低到高），新增浮层时请引用这些变量而非裸写数字： */
+  --z-rail: 40; /* 工作台细侧栏（高于顶栏 z-index:20，防止折叠态 tooltip 被顶栏截断） */
+  --z-sidebar: 40; /* 宽屏完整侧栏 */
+  --z-bottom-tab: 45; /* 窄屏底部 Tab */
+  --z-fullscreen: 50; /* 播放器全屏 */
+  --font: var(--font-app);
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+  /* 动效节奏：操作反馈 120—180ms，面板 180—240ms */
+  --dur-fast: 0.14s;
+  --dur: 0.18s;
+  --dur-slow: 0.22s;
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  /* 字阶（scoped，勿放 @theme 以免覆盖 Tailwind 全局 text-*） */
+  --fs-2xs: 11px;
+  --fs-xs: 12px;
+  --fs-sm: 13px;
+  --fs-md: 15px;
+  --fs-lg: 17px;
+  --fs-xl: 20px;
+  --fs-2xl: 28px;
+  --lh-2xs: 1.4;
+  --lh-xs: 1.4;
+  --lh-sm: 1.45;
+  --lh-md: 1.5;
+  --lh-lg: 1.4;
+  --lh-xl: 1.3;
+  --lh-2xl: 1.25;
+}
+
+/* 应用外壳布局：Apple Music 式漫射丝绸氛围底光 + 44px 高饱和毛玻璃折射基底。 */
+.ca-app {
+  height: 100%;
+  width: 100%;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 232px minmax(0, 1fr);
+  transition: grid-template-columns 0.18s var(--ease);
+  background-color: var(--bg-app);
+  background-image:
+    radial-gradient(1100px 680px at 0% 0%, var(--ambient-1) 0%, transparent 72%),
+    radial-gradient(960px 620px at 100% 0%, var(--ambient-2) 0%, transparent 70%),
+    radial-gradient(980px 640px at 50% 100%, var(--ambient-3) 0%, transparent 74%);
+  color: var(--text-1);
+  font-family: var(--font);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow: hidden;
+  position: relative;
+}
+
+/* 禁用全屏深色缩略图模糊涂抹（根治图 2 整页发脏发暗问题）。 */
+.ca-app-backdrop,
+.ca-app-backdrop-img,
+.ca-app-backdrop-scrim {
+  display: none !important;
+}
+
+/* AI 伴读面板外壳：v3 Level 1 悬浮岛玻璃（高透磨砂 + 顶缘高光棱边） */
+.ca-assistant-panel {
+  background-color: var(--glass-panel-bg);
+  background-image: linear-gradient(
+    165deg,
+    rgb(255 255 255 / 0.78) 0%,
+    rgb(246 243 236 / 0.64) 100%
+  );
+  -webkit-backdrop-filter: var(--glass-blur-panel);
+  backdrop-filter: var(--glass-blur-panel);
+  border: 1px solid var(--glass-border-outer);
+  box-shadow: var(--glass-highlight-inner), var(--shadow-pop);
+}
+
+[data-theme="dark"] .ca-assistant-panel {
+  background-image: linear-gradient(
+    165deg,
+    rgb(38 42 38 / 0.76) 0%,
+    rgb(22 24 21 / 0.64) 100%
+  );
+}
+
+:root[data-theme="dark"],
+.ca-app[data-theme="dark"] {
+  --accent: #d4e4df;
+  --accent-press: #bfd5ce;
+  --on-accent: #132422;
+  --on-accent-press: #0e1b19;
+  --accent-weak: #213632;
+  --accent-weak-2: #2b4540;
+  --accent-text: #a8d1c4;
+  --video-accent: #8ac2b4;
+  --color-primary: #d4e4df;
+  --color-primary-foreground: #132422;
+  --grad-accent: linear-gradient(
+    120deg,
+    #a8d1c4 0%,
+    #d4e4df 100%
+  );
+  --grad-brand: linear-gradient(
+    135deg,
+    #213632 0%,
+    #31524b 100%
+  );
+  --grad-video-progress: linear-gradient(
+    90deg,
+    #74b0a1 0%,
+    var(--video-accent) 100%
+  );
+}
+
+/* 仅把交互控件的边界抬到 3:1；分区线继续使用较安静的 subtle/faint 层级。 */
+[data-theme="dark"] :where(
+  button,
+  input,
+  textarea,
+  select,
+  [role="button"],
+  [role="tab"],
+  [role="slider"]
+) {
+  --border-subtle: var(--border-control);
+  --line: var(--border-control);
+}
+
+/* Tailwind 的 text-white 是静态色；实色 primary/强调色控件改走动态前景 token。 */
+:root [class~="text-primary"] {
+  color: var(--accent-text) !important;
+}
+
+:root [class~="bg-primary"][class~="text-white"]:not(:disabled),
+:root [class~="bg-primary"][class~="!text-white"]:not(:disabled),
+:root [class~="bg-[var(--accent)]"][class~="text-white"]:not(:disabled),
+:root [class~="bg-[var(--accent)]"][class~="!text-white"]:not(:disabled) {
+  color: var(--on-accent) !important;
+}
+
+@media (hover: hover) {
+  :root [class~="hover:bg-primary"][class~="hover:!text-white"]:hover,
+  :root .group:hover [class~="group-hover:bg-primary"][class~="group-hover:text-white"] {
+    color: var(--on-accent) !important;
+  }
+
+  :root [class~="bg-[var(--accent)]"][class~="hover:bg-[var(--accent-press)]"]:hover {
+    color: var(--on-accent-press) !important;
+  }
+}

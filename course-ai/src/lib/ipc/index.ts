@@ -1,0 +1,40 @@
+/**
+ * 前端到 Tauri 后端的唯一通道。按领域拆在同目录各文件里，这里汇总成一个 `ipc` 对象：
+ * 调用方和测试（`vi.mock("@/lib/ipc")`）都只认这个入口。
+ */
+import { app, sync, secrets, dev, notify, settings, whisper, backup, tools } from "./system";
+import { courses, videos, trash, subscriptions } from "./library";
+import { srs, stats, concepts } from "./study";
+import { assistant } from "./assistant";
+import { pipeline, transcripts, playbackMarks, ai, slides, clips, exporting, danmaku, translation } from "./media";
+
+export * from "./types";
+
+export const ipc = {
+  app,
+  sync,
+  courses,
+  videos,
+  trash,
+  subscriptions,
+  srs,
+  stats,
+  concepts,
+  secrets,
+  dev,
+  notify,
+  assistant,
+  settings,
+  whisper,
+  pipeline,
+  transcripts,
+  playbackMarks,
+  ai,
+  slides,
+  clips,
+  export: exporting,
+  translation,
+  backup,
+  tools,
+  danmaku,
+};

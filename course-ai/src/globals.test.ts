@@ -1,0 +1,304 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+
+/** 按 @import 顺序内联本地样式文件，得到与构建时同序的整份样式表。 */
+function readStylesheet(file: string): string {
+  return readFileSync(file, "utf8").replace(
+    /^@import "(\.[^"]+)";$/gm,
+    (_, relative: string) => readStylesheet(resolve(dirname(file), relative)),
+  );
+}
+
+const css = readStylesheet(resolve("src/globals.css"));
+
+function contrastRatio(foreground: string, background: string): number {
+  const luminance = (hex: string) => {
+    const channels = hex
+      .match(/[0-9a-f]{2}/gi)!
+      .map((channel) => Number.parseInt(channel, 16) / 255)
+      .map((channel) =>
+        channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4,
+      );
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  };
+  const foregroundLuminance = luminance(foreground);
+  const backgroundLuminance = luminance(background);
+  return (
+    (Math.max(foregroundLuminance, backgroundLuminance) + 0.05) /
+    (Math.min(foregroundLuminance, backgroundLuminance) + 0.05)
+  );
+}
+
+describe("浅色状态文字对比度", () => {
+  it("成功与警告小字在各自底色上至少达到 4.5:1", () => {
+    const light = css.match(/^:root\s*\{[\s\S]*?\n\}/m)?.[0] ?? "";
+    const token = (name: string) =>
+      light.match(new RegExp(`--${name}:\\s*(#[0-9a-f]{6})`, "i"))?.[1] ?? "";
+
+    expect(contrastRatio(token("status-ok"), token("status-ok-bg"))).toBeGreaterThanOrEqual(
+      4.5,
+    );
+    expect(
+      contrastRatio(token("status-warn"), token("status-warn-bg")),
+    ).toBeGreaterThanOrEqual(4.5);
+  });
+});
+
+describe("强调色令牌的用法约束", () => {
+  it("前景色一律用 --accent-text，不用 --accent", () => {
+    // --accent 是实心块的底色。它在暗色主题里刻意保持原值，白字才压得住；
+    // --accent-text 才是随主题走的前景变体（暗色下会变亮）。
+    // 拿 --accent 当图标/文字色，在近黑底上只有 3.7:1，而且与页面别处的强调蓝
+    // 明显不是同一个颜色——左栏选中项、底部选中页签、空态图标一度全踩了这个坑。
+    const misuse = [
+      ...css.matchAll(
+        /^[ \t]*(?:color|-webkit-text-fill-color):\s*var\(--accent\)\s*;/gm,
+      ),
+    ].map((match) => match[0].trim());
+
+    expect(misuse).toEqual([]);
+  });
+
+  it("--accent-text 在两套主题下都有值", () => {
+    // 上一条把前景都指向了 --accent-text；它若只在亮色下定义，等于把问题挪了个地方。
+    const light = css.match(/^:root\s*\{[\s\S]*?\n\}/m)?.[0] ?? "";
+    const dark = css.match(/^\[data-theme="dark"\]\s*\{[\s\S]*?\n\}/m)?.[0] ?? "";
+
+    expect(light).toMatch(/--accent-text:/);
+    expect(dark).toMatch(/--accent-text:/);
+  });
+});
+
+describe("动效的实现约束", () => {
+  /** 取出所有 @keyframes 块（名字 -> 块内声明的属性集合）。 */
+  function keyframeProperties() {
+    const out = new Map<string, Set<string>>();
+    const header = /@keyframes\s+([\w-]+)\s*\{/g;
+    for (let match = header.exec(css); match; match = header.exec(css)) {
+      let index = match.index + match[0].length;
+      let depth = 1;
+      while (depth > 0 && index < css.length) {
+        if (css[index] === "{") depth += 1;
+        else if (css[index] === "}") depth -= 1;
+        index += 1;
+      }
+      const body = css.slice(match.index + match[0].length, index - 1);
+      const properties = new Set(
+        [...body.matchAll(/^[ \t]*([a-z-]+)[ \t]*:/gm)].map((line) => line[1]),
+      );
+      out.set(match[1], properties);
+    }
+    return out;
+  }
+
+  it("关键帧只动合成器扛得住的属性", () => {
+    // 动 width/height/top/margin 这类会让浏览器每帧重排整棵子树——列表长一点就掉帧。
+    // transform / opacity / clip-path 走合成，与布局无关，长文稿页面上也稳。
+    const allowed = new Set([
+      "transform",
+      "opacity",
+      "clip-path",
+      "visibility",
+      "animation-timing-function",
+    ]);
+
+    const offenders: string[] = [];
+    for (const [name, properties] of keyframeProperties()) {
+      for (const property of properties) {
+        if (!allowed.has(property)) offenders.push(`${name}: ${property}`);
+      }
+    }
+
+    expect(offenders).toEqual([]);
+  });
+
+  it("减少动效的全局兜底还在，且过渡与动画都关得掉", () => {
+    // 真正保护前庭敏感用户的是这一块：无限循环的打字点、主题圆形揭开这些没有单独
+    // 包 no-preference 的动画，全靠它压平。它一旦被删，整个应用的动效就再也关不掉了，
+    // 而这种缺失在开发机上永远看不出来——开发者的系统通常没开「减少动态效果」。
+    const reduce =
+      css.match(
+        /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\n\}\n/m,
+      )?.[0] ?? "";
+
+    expect(reduce).toMatch(/transition-duration:\s*0\.01ms\s*!important/);
+    expect(reduce).toMatch(/animation-duration:\s*0\.01ms\s*!important/);
+    expect(reduce).toMatch(/animation-iteration-count:\s*1\s*!important/);
+    // 这里刻意不断言「圆形揭开也被关掉」：它只在用户亲手点切换按钮时触发，属于对直接
+    // 操作的即时反馈，文件里有一段注释专门解释为什么减动效下也照常展示。断言它会把
+    // 那个决定反过来钉死。
+  });
+
+  it("每个关键帧都真的被用上了", () => {
+    // 留着没人用的关键帧，下次改动效时会照着一段死代码猜意图。
+    const unused = [...keyframeProperties().keys()].filter(
+      (name) => !new RegExp(`animation:[^;]*\\b${name}\\b`).test(css),
+    );
+
+    expect(unused).toEqual([]);
+  });
+});
+
+describe("设计令牌的三级圆角与动效节奏", () => {
+  it("控件 8、菜单/小面板 12、内容容器 16", () => {
+    expect(css).toMatch(/--radius-sm:\s*6px/);
+    expect(css).toMatch(/--radius-md:\s*8px/);
+    expect(css).toMatch(/--radius-lg:\s*12px/);
+    expect(css).toMatch(/--radius-xl:\s*16px/);
+    expect(css).toMatch(/--r-sm:\s*8px/);
+    expect(css).toMatch(/--r-md:\s*12px/);
+    expect(css).toMatch(/--r-lg:\s*16px/);
+  });
+
+  it("操作反馈 120—180ms，面板 180—240ms", () => {
+    const seconds = (name: string) => {
+      const value = css.match(new RegExp(`--${name}:\\s*([0-9.]+)s`))?.[1];
+      expect(value, `missing --${name}`).toBeDefined();
+      return Number(value);
+    };
+    expect(seconds("dur-fast")).toBeGreaterThanOrEqual(0.12);
+    expect(seconds("dur-fast")).toBeLessThanOrEqual(0.18);
+    expect(seconds("dur")).toBeGreaterThanOrEqual(0.18);
+    expect(seconds("dur")).toBeLessThanOrEqual(0.24);
+    expect(seconds("dur-slow")).toBeGreaterThanOrEqual(0.18);
+    expect(seconds("dur-slow")).toBeLessThanOrEqual(0.24);
+  });
+});
+
+describe("降低透明度偏好", () => {
+  it("表面回退为实色，并关闭背景模糊", () => {
+    const block =
+      css.match(
+        /@media\s*\(prefers-reduced-transparency:\s*reduce\)\s*\{[\s\S]*?\n\}\n/m,
+      )?.[0] ?? "";
+    expect(block).toMatch(/--surface-card:\s*#ffffff/);
+    expect(block).toMatch(/--surface-input:\s*#fcfcfd/);
+    expect(block).toMatch(/backdrop-filter:\s*none\s*!important/);
+    const dark = block.match(/\[data-theme="dark"\][\s\S]*$/)?.[0] ?? "";
+    expect(dark).toMatch(/--surface-card:\s*#161b22/);
+    expect(dark).toMatch(/--surface-card-hover:\s*#1e242c/);
+  });
+});
+
+describe("窄屏 shell 的响应式约束", () => {
+  it("wide 触控平板竖屏仍使用单列、底栏预留和稳定的叠放工作台", () => {
+    const shell =
+      css.match(/^\.ca-app\[data-shell="stacked"\]\s*\{[\s\S]*?\n\}/m)?.[0] ?? "";
+    const main =
+      css.match(/^\.ca-app\[data-shell="stacked"\] \.ca-main\s*\{[\s\S]*?\n\}/m)?.[0] ?? "";
+    const bottomInset =
+      css.match(
+        /^\.ca-app\[data-shell="stacked"\]\[data-view="library"\] \.ca-main\s*\{[\s\S]*?\n\}/m,
+      )?.[0] ?? "";
+    const stackedWorkbench =
+      css.match(/^\.ca-wb\[data-layout="stacked"\]\s*\{[\s\S]*?\n\}/m)?.[0] ?? "";
+
+    expect(shell).toMatch(/grid-template-columns:\s*minmax\(0, 1fr\)/);
+    expect(main).toMatch(/safe-area-inset-top/);
+    expect(bottomInset).toMatch(/56px\s*\+\s*env\(safe-area-inset-bottom/);
+    expect(stackedWorkbench).toMatch(/display:\s*flex/);
+    expect(stackedWorkbench).toMatch(/flex-direction:\s*column/);
+    expect(css).toMatch(
+      /^\.ca-wb\[data-layout="stacked"\] \.ca-stage\s*\{\s*aspect-ratio:\s*16\s*\/\s*9;/m,
+    );
+    expect(css).toMatch(
+      /^\.ca-wb\[data-layout="stacked"\] \.ca-panel-col\s*\{[\s\S]*?min-height:\s*0;/m,
+    );
+  });
+});
+
+describe("阴影与过渡的写法约束", () => {
+  function componentSources() {
+    const files: string[] = [];
+    // 功能模块、通用 UI 与页面都扫：裸 shadow 的案发地就在 src/pages/Home.tsx，
+    // 只扫组件会放走页面里的同类问题。
+    const roots = [resolve("src/features"), resolve("src/ui"), resolve("src/pages")];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.name.endsWith(".tsx") && !entry.name.includes(".test."))
+          files.push(full);
+      }
+    };
+    for (const root of roots) walk(root);
+    return files;
+  }
+
+  it("阴影走主题令牌，不用 Tailwind 的原生档位", () => {
+    // Tailwind 的 shadow-sm/lg/xl 是按浅色背景调的 10% 纯黑，放到暗色主题近黑的底上
+    // 等于没有——浮层、选中丸、划选浮出的按钮全部与背景糊在一起。
+    // 裸 shadow 与 shadow-sm 同源同病（也是浅色 10% 纯黑），一并拦截。
+    // 例外是视频舞台里那两处：它们永远压在纯黑上，原生阴影在那儿本来就是对的。
+    // 裸 shadow 的匹配只认「后面跟空白/引号/行尾」，shadow-[var(...)] 这类令牌引用不误伤。
+    const bareShadow = /(?:^|\s)["']?shadow(?=\s|["']|$)/;
+    const offenders: string[] = [];
+    for (const file of componentSources()) {
+      readFileSync(file, "utf8")
+        .split("\n")
+        .forEach((line, index) => {
+          if (!/\bshadow-(sm|md|lg|xl|2xl)\b/.test(line) && !bareShadow.test(line)) return;
+          if (line.includes("bg-black")) return;
+          offenders.push(`${file.replace(resolve("src"), "")}:${index + 1}`);
+        });
+    }
+
+    expect(offenders).toEqual([]);
+  });
+
+  it("自定义阴影令牌不与 Tailwind 的同名变量撞车", () => {
+    // Tailwind v4 在 @theme 里定义 --shadow-xs/sm/md/lg/xl/2xl 并据此生成工具类。
+    // 在 :root 上重定义同名变量，会连带改掉全应用 shadow-* 的输出——而且只在
+    // 构建产物里看得出来，源码上一切正常。
+    const reserved = ["xs", "sm", "md", "lg", "xl", "2xl", "inner", "none"];
+    const declared = [...css.matchAll(/^\s*--shadow-([\w-]+)\s*:/gm)].map((m) => m[1]);
+
+    expect(declared.filter((name) => reserved.includes(name))).toEqual([]);
+  });
+
+  it("暗色主题的每档阴影都带顶部内高光", () => {
+    // 底已经接近纯黑，再黑也黑不出边界——暗色下把层次分开的其实是那道 inset 亮边，
+    // 不是投影。去掉它，卡片、菜单、选中丸就全平贴在背景上了。
+    const dark =
+      css.match(/^\[data-theme="dark"\]\s*\{[\s\S]*?\n\}/m)?.[0] ?? "";
+    const tokens = [...dark.matchAll(/--shadow-([\w-]+)\s*:\s*([^;]+);/g)];
+
+    expect(tokens.length).toBeGreaterThan(0);
+    expect(
+      tokens.filter(([, , value]) => !value.includes("inset")).map(([, name]) => name),
+    ).toEqual([]);
+  });
+
+  it("受光层不占用 box-shadow", () => {
+    // .ca-sheen 会和挂着 --shadow-pop 的浮层按钮叠在同一个元素上。
+    // 两条 box-shadow 是互相覆盖而不是叠加的，所以高光只能走 background-image。
+    const sheen = css.match(/^\.ca-sheen\s*\{[\s\S]*?\n\}/m)?.[0] ?? "";
+
+    expect(sheen).toMatch(/background-image:/);
+    expect(sheen).not.toMatch(/box-shadow:/);
+  });
+
+  it("不用 transition-all", () => {
+    // transition-all 会把「所有」属性都纳入过渡，包括 width/height 这类触发重排的。
+    // 进度条正是这么写的：宽度由内联样式驱动，每帧都要重排一次父容器。
+    // 写清楚要过渡哪个属性，别人也才看得出这里到底想动什么。
+    const offenders = componentSources().filter((file) =>
+      /\btransition-all\b/.test(readFileSync(file, "utf8")),
+    );
+
+    expect(offenders.map((file) => file.replace(resolve("src"), ""))).toEqual([]);
+  });
+
+  it("播放器祖先与学习面板列不声明 backdrop-filter / transform，避免把全屏视频与划选浮层（position: fixed）困在分栏内", () => {
+    for (const selector of [".ca-wb", ".ca-player-col", ".ca-stage-wrap", ".ca-stage", ".ca-panel-col"]) {
+      const escaped = selector.replace(".", "\\.");
+      const block = css.match(new RegExp(`^${escaped}\\s*\\{[\\s\\S]*?\\n\\}`, "m"))?.[0] ?? "";
+      expect(block, `${selector} block should exist`).not.toBe("");
+      expect(block).not.toMatch(/\bbackdrop-filter\s*:/);
+      expect(block).not.toMatch(/\btransform\s*:/);
+      expect(block).not.toMatch(/\bfilter\s*:/);
+    }
+  });
+});
+

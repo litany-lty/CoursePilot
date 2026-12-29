@@ -1,0 +1,702 @@
+/* 应用外壳：外壳网格、rail、主区列、课程侧栏与图标按钮。 */
+
+/* Shell 由实际导航结构决定，不能只看宽度 bucket：12.9" iPad
+   竖屏虽是 wide，React 仍会隐藏侧栏并使用底部导航。 */
+.ca-app[data-shell="stacked"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.ca-app[data-shell="stacked"] .ca-main {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 8px);
+}
+
+/* 展开侧栏占首列 232px；折叠后换成 76px 图标栏（完整包纳红黄绿交通灯 x:14..66px，绝不切割绿灯）。
+   两个状态都只保留两列，不再让「图标栏 + 侧栏」同时占位。 */
+.ca-app[data-sidebar="collapsed"] {
+  grid-template-columns: 76px minmax(0, 1fr);
+}
+
+.ca-rail {
+  position: relative;
+  grid-column: 1;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  background-color: var(--glass-nav-bg);
+  background-image: linear-gradient(
+    165deg,
+    rgb(255 255 255 / 0.72) 0%,
+    rgb(242 248 245 / 0.48) 48%,
+    rgb(246 243 236 / 0.56) 100%
+  );
+  -webkit-backdrop-filter: var(--glass-blur-nav);
+  backdrop-filter: var(--glass-blur-nav);
+  border: none;
+  border-right: 1px solid var(--glass-border-outer);
+  box-shadow:
+    inset -1px 0 0 rgb(255 255 255 / 0.68),
+    4px 0 24px -8px rgb(20 32 28 / 0.06);
+  border-radius: 0;
+  /* Overlay 标题栏下，76px 宽完整包纳红黄绿交通灯（x:14..66px），顶部预留 44px 让图标从交通灯正下方整齐排列。 */
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 44px 0 12px;
+  gap: 4px;
+  z-index: var(--z-rail);
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-app-region: drag;
+}
+
+.ca-rail button {
+  -webkit-app-region: no-drag;
+}
+
+[data-theme="dark"] .ca-rail {
+  background-image: linear-gradient(
+    165deg,
+    rgb(38 42 38 / 0.72) 0%,
+    rgb(24 27 24 / 0.52) 52%,
+    rgb(22 24 21 / 0.58) 100%
+  );
+  box-shadow:
+    inset -1px 0 0 rgb(255 255 255 / 0.06),
+    4px 0 24px -8px rgb(0 0 0 / 0.35);
+}
+
+.ca-rail .rail-logo {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  flex: 0 0 auto;
+  background: transparent;
+  color: var(--text-3);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease);
+}
+
+@media (hover: hover) {
+  .ca-rail .rail-logo:hover {
+    background: var(--bg-sunken);
+    color: var(--text-1);
+  }
+}
+
+.ca-rail .rail-logo.active {
+  background: var(--accent-weak);
+  color: var(--accent-text);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--accent-text) 20%, transparent);
+}
+
+.ca-rail .rail-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease);
+  border: none;
+  background: transparent;
+}
+
+@media (hover: hover) {
+.ca-rail .rail-btn:hover {
+  background: var(--bg-sunken);
+  color: var(--text-1);
+}
+}
+
+.ca-rail .rail-btn.active {
+  background: var(--accent-weak);
+  color: var(--accent-text);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--accent-text) 20%, transparent);
+}
+
+.ca-rail .rail-btn.rail-btn-ai {
+  color: var(--ai-text);
+}
+
+@media (hover: hover) {
+  .ca-rail .rail-btn.rail-btn-ai:hover {
+    background: var(--ai-weak);
+    color: var(--ai-text);
+  }
+}
+
+.ca-rail .rail-btn.rail-btn-ai.active {
+  background: var(--ai-weak);
+  color: var(--ai-text);
+  box-shadow: inset 0 0 0 0.5px var(--ai-border);
+}
+
+.ca-rail .rail-sp {
+  flex: 1;
+}
+
+/* rail-logo 在工作台是「返回课程库」按钮：抹掉 button 默认样式。 */
+.ca-rail button.rail-logo {
+  border: none;
+  cursor: pointer;
+  padding: 0;
+}
+
+/* 折叠态队列计数徽标：钉在按钮右上角。 */
+.ca-rail .rail-btn {
+  position: relative;
+}
+
+.ca-rail .rail-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+}
+
+/* 主导航组与底部系统组之间的分隔线：比裸 spacer 多一层「这是两区」的可读性。 */
+.ca-rail .rail-divider {
+  width: 22px;
+  height: 1px;
+  margin: 2px 0 6px;
+  flex: none;
+  background: var(--line-soft);
+}
+
+/* Rail 自定义 tooltip */
+@media (hover: hover) and (pointer: fine) {
+  .ca-rail [data-tip] {
+    position: relative;
+  }
+
+  .ca-rail [data-tip]::after {
+    content: attr(data-tip);
+    position: absolute;
+    left: calc(100% + 8px);
+    top: 50%;
+    translate: 0 -50%;
+    padding: 5px 9px;
+    border-radius: 8px;
+    background: var(--surface-stage-overlay);
+    color: #fff;
+    font-size: var(--fs-xs);
+    font-weight: 500;
+    line-height: 1.3;
+    white-space: nowrap;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--dur-fast) var(--ease);
+    z-index: 60;
+  }
+
+  .ca-rail [data-tip]:hover::after {
+    opacity: 1;
+    transition-delay: 0.4s;
+  }
+}
+
+.ca-main {
+  position: relative;
+  grid-column: 2;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: transparent;
+}
+
+/* 视频全屏时彻底隐藏左侧导航岛（rail / side），并让主区占满整窗 */
+.ca-app[data-video-fullscreen="true"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.ca-app[data-video-fullscreen="true"] .ca-rail,
+.ca-app[data-video-fullscreen="true"] .ca-side {
+  display: none !important;
+}
+
+.ca-app[data-video-fullscreen="true"] .ca-main {
+  grid-column: 1 / -1;
+}
+
+/* 窄屏（stacked）只有单列，主区钉回第 1 列，避免被上面的 grid-column:3 挤出隐式列。 */
+.ca-app[data-shell="stacked"] .ca-main {
+  grid-column: 1;
+}
+
+.ca-main-col {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  overflow: hidden;
+  background: transparent;
+}
+
+/* 导航高透毛玻璃侧栏（v3 §3.2 & §4.1）：全高贴边无断层，左上角红黄绿交通灯与 [◧] 严格同行对齐 */
+.ca-side {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background-color: var(--glass-nav-bg);
+  background-image: linear-gradient(
+    165deg,
+    rgb(255 255 255 / 0.72) 0%,
+    rgb(242 248 245 / 0.54) 48%,
+    rgb(246 243 236 / 0.56) 100%
+  );
+  -webkit-backdrop-filter: var(--glass-blur-nav);
+  backdrop-filter: var(--glass-blur-nav);
+  border: none;
+  border-right: 1px solid var(--glass-border-outer);
+  border-radius: 0;
+  box-shadow:
+    inset -1px 0 0 rgb(255 255 255 / 0.68),
+    4px 0 24px -8px rgb(20 32 28 / 0.06);
+  display: flex;
+  flex-direction: column;
+  padding: 6px 10px 10px;
+  z-index: var(--z-sidebar);
+  grid-column: 1;
+}
+
+[data-theme="dark"] .ca-side {
+  background-image: linear-gradient(
+    165deg,
+    rgb(38 42 38 / 0.72) 0%,
+    rgb(24 28 26 / 0.54) 52%,
+    rgb(22 24 21 / 0.58) 100%
+  );
+  box-shadow:
+    inset -1px 0 0 rgb(255 255 255 / 0.06),
+    4px 0 24px -8px rgb(0 0 0 / 0.35);
+}
+
+.ca-brand {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  height: 28px;
+  min-height: 28px;
+  margin-bottom: 8px;
+  /* v3 §4.1：左侧 68px 留给 macOS 原生红黄绿交通灯（y=14px），右侧收起按钮 [◧] 与交通灯严格同行对齐 */
+  padding: 0 2px 0 68px;
+  position: relative;
+  -webkit-app-region: drag;
+}
+
+.ca-brand button {
+  -webkit-app-region: no-drag;
+}
+
+.ca-side .ca-brand .ca-icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+}
+
+/* 保留 DOM 供读屏与测试查询，但视觉上不在红黄绿交通灯与 [◧] 之间夹塞图标和文字（v3 §4.1） */
+.ca-brand .logo,
+.ca-brand .label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* 窄屏整屏课程页仍可复用的添加按钮样式 */
+.ca-new-btn {
+  width: 100%;
+  height: 38px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line) !important;
+  border-radius: 8px !important;
+  background: var(--accent) !important;
+  color: var(--on-accent) !important;
+  font-size: 13px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  box-shadow: var(--shadow-raise);
+  transition: background var(--dur-fast) var(--ease);
+}
+
+.ca-new-btn:hover {
+  background: var(--accent-press) !important;
+  color: var(--on-accent-press) !important;
+}
+
+.ca-nav-label {
+  margin: 8px 0 6px;
+  padding: 2px 9px 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-3);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+/* v2 §6.1：「我的课程」右侧轻量 + 按钮，取代侧栏全宽大主按钮 */
+.ca-nav-add-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+
+@media (hover: hover) {
+  .ca-nav-add-btn:hover:not(:disabled) {
+    background: var(--bg-sunken);
+    color: var(--text-1);
+  }
+}
+
+.ca-nav-add-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* 展开侧栏：上部目的地与底部动作共用同一行高，和课程条目保持同一节奏。 */
+.ca-side-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.ca-side-dest {
+  width: 100%;
+  padding: 0 9px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ca-side-badge {
+  flex: 0 0 auto;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+}
+
+.ca-side-kbd {
+  margin-left: auto;
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-sunken);
+  color: var(--text-3);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.ca-side-footer {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.ca-nav {
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0px,
+    rgba(0, 0, 0, 0.25) 4px,
+    rgba(0, 0, 0, 0.7) 10px,
+    #000 18px,
+    #000 calc(100% - 18px),
+    rgba(0, 0, 0, 0.4) calc(100% - 6px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0px,
+    rgba(0, 0, 0, 0.25) 4px,
+    rgba(0, 0, 0, 0.7) 10px,
+    #000 18px,
+    #000 calc(100% - 18px),
+    rgba(0, 0, 0, 0.4) calc(100% - 6px),
+    transparent 100%
+  );
+}
+
+.ca-nav-item {
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-radius: 8px;
+  color: var(--text-2);
+  font-size: 13.5px;
+  font-weight: 500;
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+  white-space: nowrap;
+  position: relative;
+}
+
+@media (hover: hover) {
+.ca-nav-item:hover {
+  background: var(--bg-sunken);
+  color: var(--text-1);
+}
+}
+
+/* Apple Music 式高透导航选中丸：微凸内高光 + 左侧短定位条 */
+.ca-nav-item.active {
+  background: color-mix(in srgb, var(--accent-weak) 82%, rgb(255 255 255 / 0.5));
+  color: var(--accent-text);
+  font-weight: 600;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.78),
+    inset 0 0 0 0.5px color-mix(in srgb, var(--accent-text) 16%, transparent),
+    0 2px 6px -2px rgb(24 52 46 / 0.08);
+}
+
+[data-theme="dark"] .ca-nav-item.active {
+  background: color-mix(in srgb, var(--accent-weak) 88%, rgb(255 255 255 / 0.06));
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.14),
+    inset 0 0 0 0.5px color-mix(in srgb, var(--accent-text) 22%, transparent),
+    0 2px 8px -2px rgb(0 0 0 / 0.35);
+}
+
+.ca-nav-item.active::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 50%;
+  translate: 0 -50%;
+  width: 3px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--accent-text);
+}
+
+.ca-nav-button {
+  min-width: 0;
+  flex: 1;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 9px 0 11px;
+  text-align: left;
+}
+
+.ca-nav-button .ic {
+  flex: 0 0 auto;
+  color: var(--text-3);
+}
+
+.ca-nav-item.active .ic {
+  color: var(--accent-text);
+}
+
+/* 智识问策（AI 助手）专属紫毫墨色 */
+.ca-side-dest-ai .ic,
+.ca-side-dest-ai {
+  color: var(--ai-text);
+}
+@media (hover: hover) {
+  .ca-side-dest-ai:hover {
+    background: var(--ai-weak);
+    color: var(--ai-text);
+  }
+}
+.ca-side-dest-ai.active {
+  background: var(--ai-weak);
+  color: var(--ai-text);
+}
+.ca-side-dest-ai.active::before {
+  background: var(--ai-text);
+}
+
+/* 藏书四色函套（松烟青 / 黛蓝 / 赭石 / 紫檀） */
+.ca-course-folio-item[data-folio="0"] .ca-nav-button .ic {
+  color: var(--folio-0);
+}
+.ca-course-folio-item[data-folio="1"] .ca-nav-button .ic {
+  color: var(--folio-1);
+}
+.ca-course-folio-item[data-folio="2"] .ca-nav-button .ic {
+  color: var(--folio-2);
+}
+.ca-course-folio-item[data-folio="3"] .ca-nav-button .ic {
+  color: var(--folio-3);
+}
+
+.ca-nav-button .nm {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 课程条目右侧的集数/进度（12集·46% / ✓）。 */
+.course-meta {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+.course-meta .pct {
+  color: var(--accent-text);
+}
+
+/* 工作台展开态：选中课程条目下内联的视频列表（缩进对齐课程名文字）。 */
+.ca-side-videos {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 6px;
+  padding-left: 26px;
+}
+
+.ca-side-video {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  font-size: 13px;
+  color: var(--text-2);
+  text-align: left;
+  cursor: pointer;
+}
+
+.ca-side-video .nm {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (hover: hover) {
+  .ca-side-video:hover {
+    background: var(--bg-sunken);
+    color: var(--text-1);
+  }
+}
+
+.ca-side-video.on {
+  background: var(--accent-weak);
+  color: var(--accent-text);
+}
+
+.ca-side-videos-empty {
+  padding: 6px 8px;
+  font-size: 12px;
+  color: var(--text-4);
+}
+
+.ca-icon-btn {
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  color: var(--text-3);
+  transition: background 0.12s, color 0.12s;
+}
+
+@media (hover: hover) {
+.ca-icon-btn:hover {
+  background: var(--bg-sunken);
+  color: var(--text-1);
+}
+}
+
+/* 课程条目的「⋯」：精确指针下叠在集数上方、悬停才出现，不再常驻占掉课程名的宽度。
+   iOS 等常显场景（data-persistent）保持原先的并排布局。 */
+@media (hover: hover) and (pointer: fine) {
+  .ca-nav-item > [data-course-menu]:not([data-persistent]) {
+    position: absolute;
+    top: 50%;
+    right: 4px;
+    translate: 0 -50%;
+    margin: 0;
+  }
+  .ca-nav-item:has(> [data-course-menu]:not([data-persistent])) .course-meta {
+    transition: opacity var(--dur-fast) var(--ease);
+  }
+  .ca-nav-item:hover:has(> [data-course-menu]:not([data-persistent])) .course-meta,
+  .ca-nav-item:focus-within:has(> [data-course-menu]:not([data-persistent])) .course-meta,
+  .ca-nav-item:has(> [data-course-menu][aria-expanded="true"]) .course-meta {
+    opacity: 0;
+  }
+}

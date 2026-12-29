@@ -1,0 +1,591 @@
+use crate::commands::courses::AppState;
+use crate::commands::settings::get_setting;
+use crate::error::{AppError, AppResult};
+use crate::jobs::{self, JobEvent};
+use crate::llm::factory::build_provider;
+use crate::llm::keychain;
+use crate::llm::profiles::{parse_profiles, parse_routing, resolve_profile, AiTask, LlmProfile};
+use crate::pipeline::ai;
+use serde::Serialize;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, State};
+
+/// Releases the per-video/task generation slot even if provider code returns an
+/// error or unwinds. The shared AppState registry also covers separate webviews.
+struct AiGenerationRegistration {
+    state: AppState,
+    request_id: String,
+    registration: Arc<AtomicBool>,
+}
+
+impl Drop for AiGenerationRegistration {
+    fn drop(&mut self) {
+        self.state
+            .unregister_cancel(&self.request_id, &self.registration);
+    }
+}
+
+fn register_ai_generation(
+    state: &AppState,
+    video_id: &str,
+    task: &str,
+) -> AppResult<AiGenerationRegistration> {
+    let request_id = format!("ai-generation:{video_id}:{task}");
+    let registration = state
+        .register_cancel_if_free(&request_id)
+        .ok_or_else(|| AppError::Other("这项内容正在生成，请等待当前任务完成后再试".into()))?;
+    Ok(AiGenerationRegistration {
+        state: state.clone(),
+        request_id,
+        registration,
+    })
+}
+
+// ---------- profiles & keys ----------
+
+#[tauri::command]
+pub async fn cmd_get_llm_profiles(state: State<'_, AppState>) -> AppResult<Vec<LlmProfile>> {
+    let json = get_setting(&state.db, "llm_profiles").await?;
+    parse_profiles(json.as_deref())
+}
+
+#[tauri::command]
+pub async fn cmd_save_llm_profiles(
+    state: State<'_, AppState>,
+    profiles_json: String,
+    routing_json: String,
+) -> AppResult<()> {
+    save_llm_profiles(&state.db, &profiles_json, &routing_json).await
+}
+
+pub async fn save_llm_profiles(
+    db: &crate::db::Db,
+    profiles_json: &str,
+    routing_json: &str,
+) -> AppResult<()> {
+    let profiles = parse_profiles(Some(profiles_json))?;
+    parse_routing(Some(routing_json))?;
+
+    // 密钥可能存在系统钥匙串里（表内无行可枚举），所以先对比新旧 profile
+    // 列表，把被移除的 profile 的密钥一并删掉；清理失败不阻塞保存。
+    let old_profiles = parse_profiles(get_setting(db, "llm_profiles").await?.as_deref())?;
+    for old in &old_profiles {
+        if !profiles.iter().any(|profile| profile.id == old.id) {
+            if let Err(err) = keychain::delete_api_key(db, &old.id).await {
+                tracing::warn!(profile_id = %old.id, %err, "failed to delete orphaned api key");
+            }
+        }
+    }
+
+    let mut tx = db.pool.begin().await?;
+    for (key, value) in [
+        ("llm_profiles", profiles_json),
+        ("llm_task_routing", routing_json),
+    ] {
+        sqlx::query(
+            "INSERT INTO settings(key,value) VALUES(?,?)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // 兜底：清掉仍在 settings 表里的孤儿密钥行（回退存储或升级前残留），
+    // 与 profile/routing 更新同事务。键名由 keychain 模块统一管理。
+    let stored_keys: Vec<String> =
+        sqlx::query_scalar("SELECT key FROM settings WHERE key GLOB 'llm_key_*'")
+            .fetch_all(&mut *tx)
+            .await?;
+    for key in stored_keys {
+        let profile_id = key.strip_prefix("llm_key_").unwrap_or_default();
+        if !profiles.iter().any(|profile| profile.id == profile_id) {
+            sqlx::query("DELETE FROM settings WHERE key=?")
+                .bind(key)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cmd_set_api_key(
+    state: State<'_, AppState>,
+    profile_id: String,
+    api_key: String,
+) -> AppResult<()> {
+    keychain::set_api_key(&state.db, &profile_id, &api_key).await
+}
+
+#[tauri::command]
+pub async fn cmd_has_api_key(state: State<'_, AppState>, profile_id: String) -> AppResult<bool> {
+    keychain::has_api_key(&state.db, &profile_id).await
+}
+
+// ---------- read AI products ----------
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct ChapterRow {
+    pub id: i64,
+    pub video_id: String,
+    pub title: String,
+    pub summary: Option<String>,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub order_index: i64,
+}
+
+#[tauri::command]
+pub async fn cmd_get_chapters(
+    state: State<'_, AppState>,
+    video_id: String,
+) -> AppResult<Vec<ChapterRow>> {
+    Ok(
+        sqlx::query_as("SELECT * FROM chapters WHERE video_id=? ORDER BY order_index")
+            .bind(&video_id)
+            .fetch_all(&state.db.pool)
+            .await?,
+    )
+}
+
+#[tauri::command]
+pub async fn cmd_get_notes(
+    state: State<'_, AppState>,
+    video_id: String,
+) -> AppResult<Option<String>> {
+    // 优先返回用户编辑过的 content_json，否则 content_md（前端转）
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT content_json, content_md FROM notes WHERE video_id=?")
+            .bind(&video_id)
+            .fetch_optional(&state.db.pool)
+            .await?;
+    match row {
+        Some((Some(json), _)) => Ok(Some(json)),
+        Some((None, md)) => Ok(md),
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+pub async fn cmd_save_notes(
+    state: State<'_, AppState>,
+    video_id: String,
+    content_json: String,
+) -> AppResult<()> {
+    sqlx::query(
+        "INSERT INTO notes(video_id,content_json,user_edited_at) VALUES (?,?,?)
+         ON CONFLICT(video_id) DO UPDATE SET content_json=excluded.content_json, user_edited_at=excluded.user_edited_at",
+    )
+    .bind(&video_id)
+    .bind(&content_json)
+    .bind(chrono::Utc::now().timestamp_millis())
+    .execute(&state.db.pool)
+    .await?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cmd_get_quiz(
+    state: State<'_, AppState>,
+    video_id: String,
+) -> AppResult<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT questions_json FROM quizzes WHERE video_id=?")
+            .bind(&video_id)
+            .fetch_optional(&state.db.pool)
+            .await?,
+    )
+}
+
+#[tauri::command]
+pub async fn cmd_get_summary(
+    state: State<'_, AppState>,
+    video_id: String,
+) -> AppResult<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT content_md FROM summaries WHERE video_id=?")
+            .bind(&video_id)
+            .fetch_optional(&state.db.pool)
+            .await?,
+    )
+}
+
+#[tauri::command]
+pub async fn cmd_get_mindmap(
+    state: State<'_, AppState>,
+    video_id: String,
+) -> AppResult<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT markmap_md FROM mindmaps WHERE video_id=?")
+            .bind(&video_id)
+            .fetch_optional(&state.db.pool)
+            .await?,
+    )
+}
+
+/// 哪些 AI 产物是基于旧讲稿生成的（人工改过字幕、或重跑过 AI 纠错之后）。
+///
+/// 只标记、不自动重跑：重跑要花钱，跑不跑由用户定。没有指纹记录的产物不算过期
+/// （那是这套记录上线之前生成的，无从判断）。
+#[tauri::command]
+pub async fn cmd_stale_ai_artifacts(
+    state: State<'_, AppState>,
+    video_id: String,
+) -> AppResult<Vec<String>> {
+    ai::stale_artifacts(&state.db, &video_id).await
+}
+
+// ---------- generation ----------
+
+/// 自动流水线解析后的 Provider，同时保留路由命中的 Profile 身份。
+///
+/// 手动生成只需要 provider/model；自动流水线还要知道账号级错误属于哪个 Profile，
+/// 才不会把路由到其他账号的任务一起取消。
+pub struct ResolvedProvider {
+    pub provider: crate::llm::Provider,
+    pub model: String,
+    pub profile_id: String,
+}
+
+/// 解析某个任务要用的 LLM Provider；未配置 Profile 或 API Key 时返回 None，
+/// 供自动流水线「有就跑、没有就跳过」地复用，而不报致命错误。
+pub async fn resolved_provider_for_db(
+    db: &crate::db::Db,
+    task: AiTask,
+) -> AppResult<Option<ResolvedProvider>> {
+    let profiles = parse_profiles(get_setting(db, "llm_profiles").await?.as_deref())?;
+    let routing = parse_routing(get_setting(db, "llm_task_routing").await?.as_deref())?;
+    let Some(profile) = resolve_profile(&profiles, &routing, task).cloned() else {
+        return Ok(None);
+    };
+    let Some(key) = keychain::get_api_key(db, &profile.id).await? else {
+        return Ok(None);
+    };
+    Ok(Some(ResolvedProvider {
+        provider: build_provider(&profile, key),
+        model: profile.model,
+        profile_id: profile.id,
+    }))
+}
+
+pub async fn provider_for_db(
+    db: &crate::db::Db,
+    task: AiTask,
+) -> AppResult<Option<(crate::llm::Provider, String)>> {
+    Ok(resolved_provider_for_db(db, task)
+        .await?
+        .map(|resolved| (resolved.provider, resolved.model)))
+}
+
+async fn provider_for(state: &AppState, task: AiTask) -> AppResult<(crate::llm::Provider, String)> {
+    provider_for_db(&state.db, task).await?.ok_or_else(|| {
+        AppError::Config("尚未配置可用的 LLM Profile / API Key（设置 → 大模型）".into())
+    })
+}
+
+pub async fn generate_ai_stage(
+    app: &AppHandle,
+    state: &AppState,
+    video_id: &str,
+    task: &str, // "chapters" | "notes" | "summary" | "quiz" | "mindmap"
+) -> AppResult<()> {
+    let ai_task = match task {
+        "chapters" => AiTask::Chapters,
+        "notes" => AiTask::Notes,
+        "summary" => AiTask::Summary,
+        "quiz" => AiTask::Quiz,
+        "mindmap" => AiTask::Mindmap,
+        other => return Err(AppError::Other(format!("unknown task {other}"))),
+    };
+    // React Query prevents duplicate clicks in one window; this process-wide slot
+    // is the final defense for two windows/webviews invoking the same paid task.
+    let _registration = register_ai_generation(state, video_id, task)?;
+    let db = state.db.clone();
+    let _ = jobs::ensure_jobs(&db, video_id).await;
+    let existing_job = sqlx::query_as::<_, jobs::Job>(
+        "SELECT * FROM processing_jobs WHERE video_id=? AND stage=?",
+    )
+    .bind(video_id)
+    .bind(task)
+    .fetch_optional(&db.pool)
+    .await?;
+    if let Some(job) = &existing_job {
+        jobs::start(&db, &job.id).await?;
+        let _ = jobs::update_progress(&db, &job.id, 0.02, Some("准备讲稿")).await;
+        jobs::emit_update(
+            app,
+            JobEvent {
+                video_id: video_id.to_string(),
+                job_id: job.id.clone(),
+                stage: task.to_string(),
+                status: "running".into(),
+                progress: 0.02,
+                message: Some("准备讲稿".into()),
+            },
+        );
+    }
+
+    let sink_box: Option<Box<dyn Fn(f64, &str) + Send + Sync>> = existing_job.as_ref().map(|job| {
+        let app = app.clone();
+        let db = db.clone();
+        let video_id = video_id.to_string();
+        let job_id = job.id.clone();
+        let stage = task.to_string();
+        Box::new(move |at: f64, message: &str| {
+            let db_clone = db.clone();
+            let job_clone = job_id.clone();
+            let msg_owned = message.to_string();
+            tauri::async_runtime::spawn(async move {
+                let _ = jobs::update_progress(&db_clone, &job_clone, at, Some(&msg_owned)).await;
+            });
+            jobs::emit_update(
+                &app,
+                JobEvent {
+                    video_id: video_id.clone(),
+                    job_id: job_id.clone(),
+                    stage: stage.clone(),
+                    status: "running".into(),
+                    progress: at,
+                    message: Some(message.to_string()),
+                },
+            );
+        }) as Box<dyn Fn(f64, &str) + Send + Sync>
+    });
+    let progress_ref: ai::Progress<'_> = sink_box
+        .as_deref()
+        .map(|f| f as &(dyn Fn(f64, &str) + Send + Sync));
+
+    let result: AppResult<()> = async {
+        let (provider, model) = provider_for(state, ai_task).await?;
+        match ai_task {
+            AiTask::Chapters => {
+                ai::generate_chapters(&db, &provider, &model, video_id, progress_ref).await?;
+                if crate::commands::playback_marks::generate_playback_marks(&db, video_id, true)
+                    .await
+                    .is_err()
+                {
+                    let _ =
+                        crate::commands::playback_marks::generate_playback_marks_fast(&db, video_id)
+                            .await;
+                }
+                let _ = app.emit("playback-marks:updated", video_id);
+            }
+            AiTask::Notes => {
+                ai::generate_notes(&db, &provider, &model, video_id, progress_ref).await?
+            }
+            AiTask::Summary => {
+                ai::generate_summary(&db, &provider, &model, video_id, progress_ref).await?;
+                if crate::commands::playback_marks::generate_playback_marks(&db, video_id, true)
+                    .await
+                    .is_err()
+                {
+                    let _ =
+                        crate::commands::playback_marks::generate_playback_marks_fast(&db, video_id)
+                            .await;
+                }
+                let _ = app.emit("playback-marks:updated", video_id);
+            }
+            AiTask::Quiz => {
+                ai::generate_quiz(&db, &provider, &model, video_id, progress_ref).await?
+            }
+            AiTask::Mindmap => {
+                ai::generate_mindmap(&db, &provider, &model, video_id, progress_ref).await?
+            }
+            AiTask::Rag | AiTask::Correction | AiTask::Assistant | AiTask::Digest => {
+                unreachable!("unsupported tasks are rejected before generation")
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    match result {
+        Ok(()) => {
+            if let Some(job) = existing_job {
+                let _ = jobs::update_progress(&db, &job.id, 1.0, None).await;
+                jobs::finish(&db, &job.id).await?;
+                jobs::emit_update(
+                    app,
+                    JobEvent {
+                        video_id: video_id.to_string(),
+                        job_id: job.id,
+                        stage: task.to_string(),
+                        status: "done".into(),
+                        progress: 1.0,
+                        message: None,
+                    },
+                );
+            }
+            let _ = app.emit("pipeline:finished", video_id);
+            Ok(())
+        }
+        Err(error) => {
+            if let Some(job) = existing_job {
+                let message = error.to_string();
+                if let Err(sync_error) = jobs::fail(&db, &job.id, &message).await {
+                    tracing::warn!(%sync_error, "failed to persist manual AI job failure");
+                } else {
+                    jobs::emit_update(
+                        app,
+                        JobEvent {
+                            video_id: video_id.to_string(),
+                            job_id: job.id,
+                            stage: task.to_string(),
+                            status: "failed".into(),
+                            progress: 0.0,
+                            message: Some(message),
+                        },
+                    );
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn cmd_generate_ai(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    video_id: String,
+    task: String, // "chapters" | "notes" | "summary" | "quiz" | "mindmap"
+) -> AppResult<()> {
+    generate_ai_stage(&app, &state, &video_id, &task).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::settings::set_setting;
+    use crate::db::Db;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn generation_registry_rejects_the_same_video_task_until_release() {
+        let dir = tempdir().unwrap();
+        let db = Db::connect_and_migrate(&dir.path().join("generation-lock.db"))
+            .await
+            .unwrap();
+        let state = AppState::new(db);
+
+        let first = register_ai_generation(&state, "video-1", "summary").unwrap();
+        let duplicate = register_ai_generation(&state, "video-1", "summary")
+            .err()
+            .expect("duplicate generation must be rejected");
+        assert!(duplicate.to_string().contains("正在生成"));
+
+        // Different tasks and videos do not block one another.
+        let other_task = register_ai_generation(&state, "video-1", "quiz").unwrap();
+        let other_video = register_ai_generation(&state, "video-2", "summary").unwrap();
+        drop((other_task, other_video));
+
+        drop(first);
+        assert!(register_ai_generation(&state, "video-1", "summary").is_ok());
+    }
+
+    #[tokio::test]
+    async fn subtitle_correction_uses_the_model_the_user_picked() {
+        let dir = tempdir().unwrap();
+        let db = Db::connect_and_migrate(&dir.path().join("t.db"))
+            .await
+            .unwrap();
+        set_setting(
+            &db,
+            "llm_profiles",
+            r#"[
+              {"id":"no-key","name":"A","kind":"openai","base_url":"https://api.openai.com/v1","model":"gpt-4o-mini"},
+              {"id":"with-key","name":"B","kind":"openai","base_url":"https://api.openai.com/v1","model":"gpt-4o-chosen"}
+            ]"#,
+        )
+        .await
+        .unwrap();
+        keychain::set_api_key(&db, "no-key", "sk-first")
+            .await
+            .unwrap();
+        keychain::set_api_key(&db, "with-key", "sk-chosen")
+            .await
+            .unwrap();
+        // 用户在设置里选的是第二个 profile（面板把所有任务都路由到它）。
+        set_setting(&db, "llm_task_routing", r#"{"correction":"with-key"}"#)
+            .await
+            .unwrap();
+
+        // 纠错原来走的是「配置列表里第一个有 Key 的」，会绕开用户选的模型——
+        // 可能把字幕发去非预期的服务商，也算在别人账上。
+        let (_, model) = provider_for_db(&db, AiTask::Correction)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(model, "gpt-4o-chosen");
+    }
+
+    #[tokio::test]
+    async fn correction_routing_defaults_to_the_first_profile_for_old_configs() {
+        let dir = tempdir().unwrap();
+        let db = Db::connect_and_migrate(&dir.path().join("t.db"))
+            .await
+            .unwrap();
+        set_setting(
+            &db,
+            "llm_profiles",
+            r#"[{"id":"only","name":"A","kind":"openai","base_url":"https://api.openai.com/v1","model":"gpt-4o-mini"}]"#,
+        )
+        .await
+        .unwrap();
+        keychain::set_api_key(&db, "only", "sk-test").await.unwrap();
+        // 升级前存下来的 routing 里没有 correction 字段，仍要能解析并回退到第一个。
+        set_setting(&db, "llm_task_routing", r#"{"notes":"only"}"#)
+            .await
+            .unwrap();
+
+        let (_, model) = provider_for_db(&db, AiTask::Correction)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(model, "gpt-4o-mini");
+    }
+
+    #[tokio::test]
+    async fn saving_profiles_removes_orphaned_api_keys_atomically() {
+        let dir = tempdir().unwrap();
+        let db = Db::connect_and_migrate(&dir.path().join("t.db"))
+            .await
+            .unwrap();
+        keychain::set_api_key(&db, "removed", "sk-removed")
+            .await
+            .unwrap();
+        keychain::set_api_key(&db, "kept", "sk-kept").await.unwrap();
+        set_setting(&db, "llmXkeyYunrelated", "keep-me")
+            .await
+            .unwrap();
+
+        let profiles = r#"[
+          {"id":"kept","name":"Kept","kind":"openai","base_url":"https://api.openai.com/v1","model":"gpt-4o-mini"}
+        ]"#;
+        let routing = r#"{"notes":"kept"}"#;
+        save_llm_profiles(&db, profiles, routing).await.unwrap();
+
+        assert!(!keychain::has_api_key(&db, "removed").await.unwrap());
+        assert!(keychain::has_api_key(&db, "kept").await.unwrap());
+        assert_eq!(
+            get_setting(&db, "llmXkeyYunrelated").await.unwrap(),
+            Some("keep-me".into())
+        );
+        assert_eq!(
+            get_setting(&db, "llm_profiles").await.unwrap().as_deref(),
+            Some(profiles)
+        );
+        assert_eq!(
+            get_setting(&db, "llm_task_routing")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(routing)
+        );
+    }
+}

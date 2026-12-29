@@ -1,0 +1,383 @@
+pub mod backup;
+pub mod cloud_sync;
+pub mod commands;
+pub mod db;
+pub mod dev_log;
+pub mod error;
+pub mod export;
+pub mod jobs;
+pub mod llm;
+pub mod media_server;
+pub mod mobile_files;
+pub mod pipeline;
+pub mod scheduler;
+pub mod sidecar;
+pub mod source_access;
+pub mod storage;
+pub mod sync;
+mod usage_log;
+
+use crate::commands::ai::{
+    cmd_generate_ai, cmd_get_chapters, cmd_get_llm_profiles, cmd_get_mindmap, cmd_get_notes,
+    cmd_get_quiz, cmd_get_summary, cmd_has_api_key, cmd_save_llm_profiles, cmd_save_notes,
+    cmd_set_api_key, cmd_stale_ai_artifacts,
+};
+use crate::commands::app::cmd_exit_app;
+use crate::commands::note_history::cmd_list_note_versions;
+use crate::commands::assistant::{cmd_assistant_ask, cmd_cancel_assistant};
+use crate::commands::backup::{cmd_backup_database, cmd_restore_database};
+use crate::commands::clips::{cmd_add_clip, cmd_delete_clip, cmd_list_clips, cmd_update_clip};
+use crate::commands::concepts::{
+    cmd_analyze_course_concepts, cmd_cancel_course_analysis, cmd_course_knowledge_chat_stream,
+    cmd_generate_course_knowledge, cmd_get_course_knowledge, cmd_list_course_concepts,
+};
+use crate::commands::courses::{
+    cmd_course_overview, cmd_create_course, cmd_delete_course, cmd_list_courses,
+    cmd_relink_course_root, cmd_rename_course, AppState,
+};
+use crate::commands::danmaku::{cmd_get_comments, cmd_get_danmaku};
+use crate::commands::export::{
+    cmd_cancel_handout, cmd_export_handout, cmd_export_mindmap, cmd_export_notes, cmd_export_quiz,
+    cmd_export_subtitles, cmd_save_share_image,
+};
+use crate::commands::notify::cmd_notify;
+use crate::commands::subscriptions::{
+    cmd_check_subscription, cmd_create_subscription, cmd_delete_subscription,
+    cmd_list_subscriptions,
+};
+use crate::commands::translate::{
+    cmd_cancel_translation, cmd_get_translations, cmd_translate_transcript,
+};
+use crate::commands::rag::{
+    cmd_cancel_rag_query, cmd_rag_query, cmd_rag_query_stream, cmd_search_transcript,
+};
+use crate::commands::settings::{cmd_get_setting, cmd_has_secret, cmd_set_secret, cmd_set_setting};
+use crate::commands::silence::cmd_video_skips;
+use crate::commands::slides::{
+    cmd_cancel_slides_extract, cmd_cancel_slides_ocr, cmd_capture_frame, cmd_extract_slides,
+    cmd_get_screenshots, cmd_get_slides, cmd_ocr_slides, cmd_read_slide_image,
+};
+use crate::commands::srs::{
+    cmd_add_card, cmd_concept_due_counts, cmd_count_due, cmd_due_by_course, cmd_due_cards,
+    cmd_due_cards_by_concept, cmd_generate_cards, cmd_generate_cards_for_concept, cmd_review_card,
+    cmd_weak_concepts,
+};
+use crate::commands::stats::{
+    cmd_continue_learning, cmd_course_totals, cmd_course_video_ids, cmd_daily_totals,
+    cmd_log_watch, cmd_next_due_at, cmd_save_video_progress, cmd_video_progress,
+};
+use crate::commands::sync::{
+    cmd_sync_now, cmd_sync_probe, cmd_sync_probe_confirm_account_change, cmd_sync_probe_send,
+    cmd_sync_probe_status, cmd_sync_probe_stop, cmd_sync_set_enabled, cmd_sync_start,
+    cmd_sync_status,
+};
+use crate::commands::tools::{
+    cmd_has_bilibili_cookies, cmd_import_bilibili, cmd_ocr_region, cmd_probe_bilibili,
+    cmd_probe_playlist, cmd_set_bilibili_cookies,
+};
+use crate::commands::playback_marks::{cmd_list_playback_marks, cmd_mark_playback};
+use crate::commands::attention::{
+    cmd_clear_attention_overrides, cmd_list_attention_overrides, cmd_set_attention_override,
+};
+use crate::commands::transcripts::{
+    cmd_list_transcripts, cmd_optimize_transcript_sentences, cmd_update_transcript,
+};
+use crate::commands::videos::{
+    cmd_add_local_batch, cmd_add_local_video, cmd_cancel_crop_detect, cmd_delete_video,
+    cmd_ensure_crop, cmd_ensure_playable, cmd_list_trash, cmd_list_videos, cmd_media_url,
+    cmd_purge_trash, cmd_purge_video, cmd_reorder_videos, cmd_restore_video, cmd_scan_folder,
+    cmd_update_video_title, cmd_video_cover,
+};
+use crate::commands::whisper::{cmd_download_whisper_model, cmd_list_whisper_models};
+use crate::db::Db;
+use crate::dev_log::{cmd_clear_dev_logs, cmd_get_dev_log_detail, cmd_get_dev_logs};
+use crate::jobs::cmd_list_jobs;
+use crate::pipeline::{
+    cmd_cancel_all_processing, cmd_cancel_processing, cmd_dismiss_processing_video,
+    cmd_list_processing_videos, cmd_pause_all_processing, cmd_pause_processing, cmd_process_video,
+    cmd_process_videos, cmd_recorrect_transcript, cmd_rerun_stage, ProcessingTasks,
+};
+use crate::pipeline::transcript_review::{cmd_get_transcript_review, cmd_review_transcript};
+use crate::usage_log::{cmd_clear_llm_usage, cmd_llm_usage};
+use tauri::Manager;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(cloud_sync::init())
+        .plugin(mobile_files::init())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            tauri::async_runtime::block_on(async move {
+                let data_dir = handle.path().app_data_dir().expect("app_data_dir");
+                std::fs::create_dir_all(&data_dir).expect("create app data dir");
+                let _ = std::fs::create_dir_all(data_dir.join("videos"));
+                let _ = std::fs::create_dir_all(data_dir.join("covers"));
+                let db_path = data_dir.join("courseai.db");
+                match crate::backup::apply_pending_restore(&data_dir, &db_path).await {
+                    Ok(true) => tracing::info!("applied pending database restore before opening SQLite"),
+                    Ok(false) => {}
+                    Err(error) => {
+                        // The restore implementation leaves the current database untouched on
+                        // every pre-replacement failure, so startup can safely continue here.
+                        tracing::error!("apply pending database restore failed: {error}")
+                    }
+                }
+                let database_existed = db_path.is_file();
+                let db = Db::connect_and_migrate(&db_path)
+                    .await
+                    .expect("db init");
+                if let Err(error) = crate::sync::identity::ensure_sync_identity(&db).await {
+                    tracing::warn!("initialize sync identity failed: {error}");
+                }
+                let app_state = AppState::new(db.clone());
+                let sync_transition = app_state.sync_transition.clone();
+                handle.manage(app_state);
+                handle.manage(ProcessingTasks::default());
+                let media = crate::media_server::start()
+                    .await
+                    .expect("media server start");
+                handle.manage(media);
+
+                // 启动维护任务延后到窗口与 MediaServer 就绪后异步执行，避免阻塞首屏与起播（P02）。
+                let maintenance_handle = handle.clone();
+                let maintenance_db = db.clone();
+                let maintenance_data_dir = data_dir.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) =
+                        crate::pipeline::recover_interrupted_processing(&maintenance_db).await
+                    {
+                        tracing::warn!("recover interrupted processing failed: {error}");
+                    }
+                    match crate::pipeline::ai::migrate_context_fingerprints(&maintenance_db).await {
+                        Ok(0) => {}
+                        Ok(rewritten) => tracing::info!(rewritten, "已按新讲稿口径改写产物指纹"),
+                        Err(error) => {
+                            tracing::warn!("migrate context fingerprints failed: {error}")
+                        }
+                    }
+                    match crate::commands::transcripts::backfill_unsplit_transcripts(
+                        &maintenance_db,
+                    )
+                    .await
+                    {
+                        Ok(0) => {}
+                        Ok(updated) => tracing::info!(updated, "已自动将历史视频长段文稿切分为一句一行"),
+                        Err(error) => {
+                            tracing::warn!("backfill unsplit transcripts failed: {error}")
+                        }
+                    }
+                    match crate::commands::playback_marks::backfill_missing_playback_marks(
+                        &maintenance_db,
+                    )
+                    .await
+                    {
+                        Ok(0) => {}
+                        Ok(updated) => tracing::info!(updated, "已自动补齐历史视频的无用与重点播放标记"),
+                        Err(error) => {
+                            tracing::warn!("backfill playback marks failed: {error}")
+                        }
+                    }
+                    if let Err(error) =
+                        crate::commands::videos::purge_expired_trash(&maintenance_db).await
+                    {
+                        tracing::warn!("purge expired trash failed: {error}");
+                    }
+                    if let Err(error) =
+                        crate::pipeline::resume_persisted_queue(&maintenance_handle).await
+                    {
+                        tracing::warn!("resume persisted processing queue failed: {error}");
+                    }
+                    crate::commands::subscriptions::spawn_scheduler(maintenance_handle.clone());
+                    // 完整库快照（VACUUM INTO）额外延后到空闲期执行，避免刚启动就与首屏/恢复队列争抢写锁。
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    if database_existed {
+                        match crate::backup::create_startup_snapshot(
+                            &maintenance_db,
+                            &maintenance_data_dir,
+                        )
+                        .await
+                        {
+                            Ok(path) => tracing::info!(
+                                path = %path.display(),
+                                "created deferred startup database snapshot"
+                            ),
+                            Err(error) => {
+                                tracing::warn!("create startup database snapshot failed: {error}")
+                            }
+                        }
+                    }
+                });
+
+                let probe_handle = handle.clone();
+                let probe_db = db.clone();
+                tauri::async_runtime::spawn(async move {
+                    let expiry_transition = sync_transition.clone();
+                    let _transition = sync_transition.lock().await;
+                    if let Err(error) = crate::commands::sync::resume_probe_engine(
+                        &probe_handle,
+                        &probe_db,
+                        expiry_transition,
+                    )
+                    .await
+                    {
+                        tracing::warn!("resume CloudKit transport probe failed: {error}");
+                    }
+                });
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            cmd_exit_app,
+            cmd_create_course,
+            cmd_list_courses,
+            cmd_course_overview,
+            cmd_delete_course,
+            cmd_rename_course,
+            cmd_relink_course_root,
+            cmd_restore_video,
+            cmd_purge_video,
+            cmd_reorder_videos,
+            cmd_purge_trash,
+            cmd_list_trash,
+            cmd_add_local_video,
+            cmd_scan_folder,
+            cmd_add_local_batch,
+            cmd_list_videos,
+            cmd_update_video_title,
+            cmd_delete_video,
+            cmd_ensure_playable,
+            cmd_ensure_crop,
+            cmd_cancel_crop_detect,
+            cmd_media_url,
+            cmd_video_cover,
+            cmd_set_setting,
+            cmd_get_setting,
+            cmd_set_secret,
+            cmd_has_secret,
+            cmd_get_dev_logs,
+            cmd_get_dev_log_detail,
+            cmd_clear_dev_logs,
+            cmd_llm_usage,
+            cmd_clear_llm_usage,
+            cmd_list_whisper_models,
+            cmd_download_whisper_model,
+            cmd_list_jobs,
+            cmd_process_video,
+            cmd_process_videos,
+            cmd_cancel_processing,
+            cmd_cancel_all_processing,
+            cmd_pause_processing,
+            cmd_pause_all_processing,
+            cmd_rerun_stage,
+            cmd_dismiss_processing_video,
+            cmd_list_processing_videos,
+            cmd_recorrect_transcript,
+            cmd_review_transcript,
+            cmd_get_transcript_review,
+            cmd_list_transcripts,
+            cmd_optimize_transcript_sentences,
+            cmd_list_playback_marks,
+            cmd_mark_playback,
+            cmd_list_attention_overrides,
+            cmd_set_attention_override,
+            cmd_clear_attention_overrides,
+            cmd_update_transcript,
+            cmd_add_clip,
+            cmd_list_clips,
+            cmd_update_clip,
+            cmd_delete_clip,
+            cmd_get_llm_profiles,
+            cmd_save_llm_profiles,
+            cmd_set_api_key,
+            cmd_has_api_key,
+            cmd_get_chapters,
+            cmd_get_notes,
+            cmd_save_notes,
+            cmd_list_note_versions,
+            cmd_get_quiz,
+            cmd_get_mindmap,
+            cmd_get_summary,
+            cmd_stale_ai_artifacts,
+            cmd_generate_ai,
+            cmd_extract_slides,
+            cmd_cancel_slides_extract,
+            cmd_video_skips,
+            cmd_ocr_slides,
+            cmd_cancel_slides_ocr,
+            cmd_get_slides,
+            cmd_read_slide_image,
+            cmd_capture_frame,
+            cmd_get_screenshots,
+            cmd_export_subtitles,
+            cmd_export_notes,
+            cmd_export_quiz,
+            cmd_export_mindmap,
+            cmd_export_handout,
+            cmd_cancel_handout,
+            cmd_save_share_image,
+            cmd_translate_transcript,
+            cmd_cancel_translation,
+            cmd_get_translations,
+            cmd_create_subscription,
+            cmd_list_subscriptions,
+            cmd_delete_subscription,
+            cmd_check_subscription,
+            cmd_backup_database,
+            cmd_restore_database,
+            cmd_rag_query,
+            cmd_rag_query_stream,
+            cmd_assistant_ask,
+            cmd_cancel_assistant,
+            cmd_cancel_rag_query,
+            cmd_search_transcript,
+            cmd_ocr_region,
+            cmd_import_bilibili,
+            cmd_probe_bilibili,
+            cmd_probe_playlist,
+            cmd_set_bilibili_cookies,
+            cmd_get_danmaku,
+            cmd_get_comments,
+            cmd_log_watch,
+            cmd_daily_totals,
+            cmd_course_totals,
+            cmd_continue_learning,
+            cmd_course_video_ids,
+            cmd_next_due_at,
+            cmd_save_video_progress,
+            cmd_video_progress,
+            cmd_analyze_course_concepts,
+            cmd_cancel_course_analysis,
+            cmd_list_course_concepts,
+            cmd_get_course_knowledge,
+            cmd_generate_course_knowledge,
+            cmd_course_knowledge_chat_stream,
+            cmd_generate_cards,
+            cmd_generate_cards_for_concept,
+            cmd_due_cards,
+            cmd_count_due,
+            cmd_review_card,
+            cmd_concept_due_counts,
+            cmd_due_cards_by_concept,
+            cmd_weak_concepts,
+            cmd_due_by_course,
+            cmd_add_card,
+            cmd_notify,
+            cmd_sync_status,
+            cmd_sync_start,
+            cmd_sync_set_enabled,
+            cmd_sync_now,
+            cmd_sync_probe,
+            cmd_sync_probe_confirm_account_change,
+            cmd_sync_probe_send,
+            cmd_sync_probe_status,
+            cmd_sync_probe_stop,
+            cmd_has_bilibili_cookies
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

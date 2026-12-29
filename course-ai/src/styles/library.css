@@ -1,0 +1,1336 @@
+/* 课程库内容：续看 hero、卡片网格、封面、徽标、菜单、空状态与列表视图。 */
+
+/* 「继续学习」书签续播条：紧凑单行天青书签条，不再与上方顶栏、下方列表形成三层厚白卡堆叠 */
+.ca-continue-hero {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 12px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent-text) 16%, transparent);
+  background: color-mix(in srgb, var(--accent-weak) 72%, var(--bg-panel));
+  color: var(--text-1);
+  cursor: pointer;
+  text-align: left;
+  transition:
+    background var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease);
+}
+
+@media (hover: hover) {
+  .ca-continue-hero:hover {
+    background: color-mix(in srgb, var(--accent-weak-2) 85%, var(--bg-panel));
+    border-color: color-mix(in srgb, var(--accent-text) 28%, transparent);
+  }
+}
+
+.ca-continue-label {
+  display: inline-block;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent-text);
+  margin-right: 8px;
+}
+
+.ca-continue-title {
+  display: inline;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.ca-continue-right {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ca-continue-pos {
+  display: block;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.ca-continue-pos .ca-continue-pct {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.ca-continue-bar {
+  width: 72px;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent-text) 16%, transparent);
+  overflow: hidden;
+}
+
+.ca-continue-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--grad-accent);
+}
+
+.ca-continue-play {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  transition: transform var(--dur-fast) var(--ease);
+}
+
+@media (hover: hover) {
+  .ca-continue-hero:hover .ca-continue-play {
+    transform: scale(1.05);
+  }
+}
+
+@keyframes ca-play-pulse {
+  0%,
+  100% {
+    transform: scale(1.04);
+  }
+  50% {
+    transform: scale(1.08);
+  }
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .ca-continue-hero:hover .ca-continue-play {
+    animation: ca-play-pulse 2.2s var(--ease) infinite;
+  }
+}
+
+/* 卡片 body 的学习信息行：时长 · 进度 / ✓ 已看完 / 处理中实时进度 / 失败提示。 */
+.ca-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+}
+
+.ca-meta-text {
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.ca-meta-text.accent {
+  color: var(--accent-text);
+}
+
+.ca-meta-text.ok {
+  color: var(--status-ok);
+}
+
+.ca-meta-text.err {
+  color: var(--status-err);
+}
+
+/* 处理中卡片：mini 进度条（宽 = 流水线整体进度）+ 阶段文案。 */
+.ca-meta-progress {
+  flex: 1 1 auto;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--surface-card-hover);
+  overflow: hidden;
+}
+
+.ca-meta-progress i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--grad-accent);
+}
+
+.ca-grid {
+  display: grid;
+  gap: 20px;
+  align-content: start;
+  /* auto-fit（而非 auto-fill）：卡片不足以铺满一行时，空轨道会塌缩，
+     卡片拉伸填满宽度。否则侧栏折叠、主区变宽后会在最右侧留出空白轨道。
+     最小列宽按密度档：舒适（默认）240px，紧凑 176px 一排塞更多卡。 */
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+}
+
+.ca-grid[data-density="compact"] {
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(176px, 1fr));
+}
+
+@media (hover: hover) {
+  .ca-grid[data-density="compact"] .ca-thumb .dur,
+  .ca-grid[data-density="compact"] .ca-card-title {
+    font-size: 13px;
+  }
+}
+
+.ca-card {
+  min-width: 0;
+  /* 不能 overflow:hidden：卡片内绝对定位的「⋯」菜单/重命名框会在窄卡上被裁掉。
+     圆角裁剪职责下放给 .ca-thumb（自身已 overflow:hidden）。 */
+  cursor: pointer;
+  background: var(--bg-panel);
+  /* 静态描边降到 faint：卡片与底已有明度差 + 双环投影分层，硬描边只在 hover 时浮现。 */
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-card);
+  transition:
+    transform var(--dur) var(--ease),
+    box-shadow var(--dur) var(--ease),
+    border-color var(--dur) var(--ease);
+}
+
+@media (hover: hover) {
+.ca-card:hover {
+  transform: translateY(-2.5px);
+  box-shadow: var(--shadow-card-hover);
+  border-color: var(--line);
+}
+}
+
+/* 封面图 hover 细微放大（超出部分被 .ca-thumb 的 overflow:hidden 裁掉），
+   与整卡上浮合成统一的「拾起」手感；三处封面（卡片/列表行/续看 hero）行为一致。
+   reduce-motion 下全局过渡被压到 0.01ms，自动退化为静止。 */
+@media (hover: hover) {
+  .ca-thumb img,
+  .row-thumb img,
+  .ca-continue-cover img {
+    transition: transform 0.5s var(--ease);
+  }
+  .ca-card:hover .ca-thumb img,
+  .ca-row:hover .row-thumb img,
+  .ca-continue-hero:hover .ca-continue-cover img {
+    transform: scale(1.04);
+    will-change: transform;
+  }
+}
+
+.ca-thumb {
+  aspect-ratio: 16 / 9;
+  position: relative;
+  overflow: hidden;
+  /* 顶部圆角跟随卡片（卡片本身不再 overflow:hidden），-1px 抵掉卡片边框。 */
+  border-radius: calc(var(--r-lg) - 1px) calc(var(--r-lg) - 1px) 0 0;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--stage);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+}
+
+/* 悬停快捷播放 affordance：整卡可点，这里只是视觉提示；触屏无 hover 就不显示。 */
+.ca-card-play {
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease);
+}
+
+@media (hover: hover) {
+  .ca-card:hover .ca-card-play {
+    opacity: 1;
+  }
+}
+
+/* 处理状态徽标：覆盖在封面左上角（与右下角的时长对角呼应）。 */
+.ca-thumb .st {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  z-index: 2;
+}
+
+/* 叠在视频画面上的徽标不吃主题变量：深色模式下半透明白底 + 半透明文字对比
+   不达标。与右下角时长角标一致，永远用深色实底 scrim + 高亮文字，状态色留在
+   圆点上（文字 + 圆点双通道，不只靠颜色）。 */
+.ca-thumb .st .ca-badge {
+  box-shadow: 0 1px 3px rgb(15 18 28 / 0.35);
+  background: rgb(15 18 28 / 0.72);
+  color: rgb(255 255 255 / 0.92);
+}
+
+.ca-thumb .dur {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  z-index: 2;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #fff;
+  background: rgb(20 20 19 / 0.72);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  padding: 2px 7px;
+  border-radius: 6px;
+}
+
+/* 「已看完」标记：进度条到头后隐藏，靠它区分看完与没看过。列表缩略图太窄，只留图标。 */
+.ca-thumb .done,
+.row-thumb .done {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: rgb(255 255 255 / 0.92);
+  background: rgb(20 20 19 / 0.72);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  padding: 2px 7px;
+  border-radius: 6px;
+}
+
+.row-thumb .done {
+  left: 4px;
+  bottom: 4px;
+  padding: 2px 4px;
+}
+
+/* 封面底部的「看到哪了」进度条（参考自适应课程库的 ov-bar）。 */
+.ca-thumb .ov-bar,
+.row-thumb .ov-bar,
+.ca-continue-cover .ov-bar,
+.ca-resume-cover .ov-bar,
+.ca-history-thumb .ov-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+  height: 4px;
+  background: rgb(15 18 28 / 0.45);
+}
+
+.ca-thumb .ov-bar > i,
+.row-thumb .ov-bar > i,
+.ca-continue-cover .ov-bar > i,
+.ca-resume-cover .ov-bar > i,
+.ca-history-thumb .ov-bar > i {
+  display: block;
+  height: 100%;
+  background: var(--grad-accent);
+}
+
+.row-thumb .ov-bar {
+  height: 3px;
+}
+
+.ca-card-body {
+  padding: 13px 15px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ca-card-title {
+  color: var(--text-1);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  line-height: 1.42;
+  letter-spacing: -0.012em;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.ca-badge,
+.ca-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 20px;
+}
+
+.ca-badge .dot,
+.ca-chip .dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.ca-badge.success,
+.ca-chip.done {
+  color: var(--status-ok);
+  background: var(--status-ok-bg);
+}
+
+.ca-badge.success .dot,
+.ca-chip.done .dot {
+  background: var(--status-ok);
+}
+
+.ca-badge.neutral,
+.ca-chip.pending,
+.ca-chip.failed {
+  color: var(--text-3);
+  background: var(--bg-sunken);
+}
+
+.ca-badge.neutral .dot,
+.ca-chip.pending .dot,
+.ca-chip.failed .dot {
+  background: var(--text-4);
+}
+
+.ca-badge.warning,
+.ca-badge.processing,
+.ca-chip.processing {
+  color: var(--status-warn);
+  background: var(--status-warn-bg);
+}
+
+.ca-badge.warning .dot,
+.ca-badge.processing .dot,
+.ca-chip.processing .dot {
+  background: var(--status-warn);
+}
+
+.ca-badge.danger {
+  color: var(--status-err);
+  background: var(--status-err-bg);
+}
+
+.ca-badge.danger .dot {
+  background: var(--status-err);
+}
+
+/* 通用菜单放在 components 层：未分层的规则会压过 Tailwind 工具类（例如给菜单项加
+   flex items-center 横排图标会失效），放进层里后调用方的工具类才能正常覆盖。 */
+@layer components {
+  .ca-menu {
+    overflow: hidden;
+    border-radius: var(--r-md);
+    border: 1px solid var(--line-soft);
+    background: var(--bg-panel);
+    padding: 5px;
+    font-size: 13.5px;
+    box-shadow: var(--shadow-pop);
+  }
+
+  .ca-menu-item {
+    display: block;
+    width: 100%;
+    padding: 7px 10px;
+    border-radius: 7px;
+    text-align: left;
+    color: var(--text-1);
+    transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  }
+
+  .ca-menu-item:hover {
+    background: var(--bg-sunken);
+  }
+
+  .ca-menu-item.danger {
+    color: var(--status-err);
+  }
+}
+
+.ca-empty-state {
+  max-width: 360px;
+  margin: 0 auto;
+  text-align: center;
+  color: var(--text-3);
+}
+
+.ca-empty-state-icon {
+  width: 56px;
+  height: 56px;
+  margin: 0 auto 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-soft);
+  /* 底色之上叠一层极淡的自上而下渐变 + 顶部高光：56px 的方块纯色一片会显得是块贴纸，
+     给一点光向就成了嵌在面板里的实物。渐变用半透明白，两套主题下都成立。 */
+  background-color: var(--bg-panel);
+  background-image: linear-gradient(
+    180deg,
+    rgb(255 255 255 / 0.06),
+    rgb(255 255 255 / 0)
+  );
+  box-shadow: var(--shadow-raise);
+  /* 前景用 --accent-text 而非 --accent：后者是实心块的底色，暗色主题下不跟着变亮，
+     当图标/文字色时在近黑底上只有 3.7:1，且与别处的强调蓝不是同一个颜色。 */
+  color: var(--accent-text);
+}
+
+.ca-empty-state-title {
+  color: var(--text-1);
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.ca-empty-state-description {
+  margin-top: 8px;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--text-3);
+}
+
+.ca-empty-state-action {
+  margin-top: 14px;
+  display: flex;
+  justify-content: center;
+}
+
+.ca-list {
+  /* 不设 max-width：列表铺满主区宽度。否则宽屏（尤其折叠侧栏后主区变宽）会停在
+     980px 靠左，最右侧留出空白、行「没有铺满」。名称列是 1fr，变宽只是标题更宽。 */
+  display: flex;
+  flex-direction: column;
+}
+
+.ca-list-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 110px 80px;
+  gap: 16px;
+  /* 右侧留出与行内一致的空间（行尾有绝对定位的「操作」按钮），让表头列与行内列对齐。 */
+  padding: 0 54px 10px 14px;
+  color: var(--text-4);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  border-bottom: 1px solid var(--line);
+}
+
+/* 「进度/时长」表头文字居中。 */
+.ca-list-head .h-dur,
+.ca-list-head .h-progress {
+  text-align: center;
+}
+
+.ca-row {
+  border-bottom: 1px solid var(--line-soft);
+  border-radius: 10px;
+  transition: background 0.12s, box-shadow 0.12s;
+}
+
+.ca-row[data-resumable="true"] {
+  background: color-mix(in srgb, var(--accent-weak) 55%, transparent);
+}
+
+@media (hover: hover) {
+.ca-row:hover {
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-card);
+}
+}
+
+.ca-row .row-button {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 110px 80px;
+  gap: 16px;
+  align-items: center;
+  /* 右内边距要盖过行尾绝对定位的「操作」按钮（right:12px + 宽 32px = 44px）再留出间隙，
+     否则右对齐的状态徽标会和三个点按钮重叠。 */
+  padding: 12px 54px 12px 14px;
+  text-align: left;
+}
+
+.ca-row .row-idx {
+  width: 20px;
+  flex: 0 0 20px;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-4);
+  text-align: center;
+}
+
+.ca-row[data-resumable="true"] .row-idx {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.row-thumb {
+  width: 64px;
+  height: 40px;
+  border-radius: 7px;
+  flex: 0 0 auto;
+  position: relative;
+  overflow: hidden;
+  background: var(--stage);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ca-row .row-main {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 13px;
+}
+
+.ca-row .row-name {
+  min-width: 0;
+  display: block;
+}
+
+.ca-row .t {
+  min-width: 0;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-1);
+  font-size: 13.5px;
+  font-weight: 550;
+}
+
+.ca-row .s {
+  display: none;
+  margin-top: 2px;
+  color: var(--text-4);
+  font-size: 12px;
+}
+
+.ca-row .c-dur {
+  font-family: var(--mono);
+  color: var(--text-3);
+  font-size: 12.5px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 列表「进度」列：已看/看完/未看/处理中/失败五态，居中对齐。 */
+.ca-row .c-progress {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 0;
+  color: var(--text-3);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.ca-row .c-progress.is-unwatched {
+  color: var(--text-4);
+  opacity: 0.48;
+  font-size: 12px;
+}
+
+.ca-row .c-progress.accent {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.ca-row .c-progress.ok {
+  color: var(--status-ok);
+}
+
+.ca-row .c-progress.err {
+  color: var(--status-err);
+}
+
+.ca-row .c-progress.processing .accent {
+  color: var(--accent-text);
+}
+
+/* 预处理与观看进度分列；操作始终可见，触屏无需悬停。 */
+.ca-course-preprocess {
+  margin: 0 0 16px;
+  padding: 12px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  border: 1px solid var(--border-faint);
+  border-radius: 12px;
+  background: var(--surface-card);
+  box-shadow: var(--shadow-card);
+}
+
+.ca-course-preprocess.is-compact {
+  margin: 0 0 12px;
+  padding: 6px 12px;
+  gap: 8px;
+  border: none;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg-sunken) 65%, transparent);
+  box-shadow: none;
+}
+
+.ca-list-preprocess .ca-list-head {
+  grid-template-columns: minmax(0, 1fr) 75px 60px 210px;
+  padding-right: 0;
+}
+
+.ca-list-preprocess .ca-row:has(.ca-row-preprocess) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 210px;
+  align-items: center;
+}
+
+.ca-list-preprocess .ca-row:has(.ca-row-preprocess) .row-button {
+  grid-template-columns: minmax(0, 1fr) 75px 60px;
+  padding-right: 0;
+}
+
+.ca-list-preprocess .ca-row:not(:has(.ca-row-preprocess)) .row-button {
+  grid-template-columns: minmax(0, 1fr) 75px 60px;
+  padding-right: 210px;
+}
+
+.ca-row-preprocess,
+.ca-card-preprocess {
+  min-width: 0;
+  display: flex;
+  gap: 6px;
+}
+
+.ca-row-preprocess {
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 8px 48px 8px 16px;
+}
+
+.ca-row-preprocess.is-ready {
+  flex-direction: row;
+  align-items: center;
+}
+
+.ca-card-preprocess {
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 14px 12px;
+}
+
+.ca-preprocess-status {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-align: left;
+}
+
+.ca-preprocess-status.is-ready {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-faint);
+  opacity: 0.72;
+}
+
+.ca-preprocess-status.failed {
+  color: var(--status-err);
+}
+
+.ca-card-preprocess > button:last-child {
+  flex: 0 0 auto;
+}
+
+@media (max-width: 760px) {
+  .ca-list-preprocess .ca-list-head { display: none; }
+  .ca-list-preprocess .ca-row:has(.ca-row-preprocess) { display: block; }
+  .ca-list-preprocess .ca-row:has(.ca-row-preprocess) .row-button {
+    grid-template-columns: minmax(0, 1fr) 70px;
+    padding-right: 48px;
+  }
+  .ca-list-preprocess .ca-row .c-dur { display: none; }
+  .ca-row-preprocess {
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+    padding: 0 14px 10px;
+  }
+  .ca-course-preprocess > div:last-child { width: 100%; }
+}
+
+/* ===== 视频卡片「⋯」：封面上的磨砂小圆钮 ===== */
+.ca-card .ca-card-more {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  color: #fff;
+  background: rgb(12 14 20 / 0.42);
+  border: 1px solid rgb(255 255 255 / 0.16);
+  -webkit-backdrop-filter: blur(10px) saturate(1.4);
+  backdrop-filter: blur(10px) saturate(1.4);
+  z-index: 12;
+  transition: opacity var(--dur-fast) var(--ease), background var(--dur-fast);
+}
+
+@media (hover: hover) {
+  .ca-card .ca-card-more:hover {
+    color: #fff;
+    background: rgb(12 14 20 / 0.62);
+  }
+}
+
+/* 列表行：没有封面可叠，退回行尾的透明图标钮，垂直居中。 */
+.ca-row .ca-card-more {
+  top: 50%;
+  right: 10px;
+  translate: 0 -50%;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--r-sm);
+  color: var(--text-3);
+  background: transparent;
+  transition: opacity var(--dur-fast) var(--ease), background var(--dur-fast), color var(--dur-fast);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ca-card .ca-card-more,
+  .ca-row .ca-card-more {
+    opacity: 0;
+  }
+  .ca-card:hover .ca-card-more,
+  .ca-card:focus-within .ca-card-more,
+  .ca-row:hover .ca-card-more,
+  .ca-row:focus-within .ca-card-more,
+  .ca-card-more[aria-expanded="true"] {
+    opacity: 1;
+  }
+}
+
+/* ===== 课程库首页（有课程、未选中时）===== */
+.ca-overview-section {
+  margin-bottom: 32px;
+}
+
+.ca-overview-heading-row {
+  margin: 0 2px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ca-overview-heading {
+  margin: 0 2px 12px;
+  font-size: var(--fs-md);
+  line-height: var(--lh-md);
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--text-1);
+}
+
+.ca-overview-heading-row .ca-overview-heading {
+  margin: 0;
+}
+
+.ca-overview-history-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-text);
+  background: color-mix(in srgb, var(--accent-weak) 75%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-text) 16%, transparent);
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease);
+}
+
+@media (hover: hover) {
+  .ca-overview-history-link:hover {
+    background: var(--accent-weak-2);
+    border-color: color-mix(in srgb, var(--accent-text) 28%, transparent);
+  }
+}
+
+.ca-history-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  background: var(--accent-weak);
+  color: var(--accent-text);
+}
+
+/* v2 §5.2 继续学习合二为一：Apple Music 级磨砂玻璃展台 + 顶部镜面内高光 */
+.ca-resume-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--glass-border-outer);
+  background: var(--glass-panel-bg);
+  -webkit-backdrop-filter: var(--glass-blur-panel);
+  backdrop-filter: var(--glass-blur-panel);
+  box-shadow: var(--glass-highlight-inner), var(--shadow-card);
+  overflow: hidden;
+}
+
+.ca-resume-card {
+  min-width: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 18px;
+  text-align: left;
+  border-radius: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  transition: background 0.16s var(--ease);
+}
+
+.ca-resume-card.ca-resume-primary {
+  padding: 16px 18px;
+  background: linear-gradient(
+    115deg,
+    color-mix(in srgb, var(--accent-weak) 58%, rgb(255 255 255 / 0.72)) 0%,
+    rgb(255 255 255 / 0.36) 56%,
+    transparent 100%
+  );
+}
+
+[data-theme="dark"] .ca-resume-card.ca-resume-primary {
+  background: linear-gradient(
+    115deg,
+    color-mix(in srgb, var(--accent-weak) 62%, rgb(30 34 32 / 0.65)) 0%,
+    rgb(24 27 25 / 0.35) 56%,
+    transparent 100%
+  );
+}
+
+/* 第 2、3 行紧凑条：显著降低行高（约 44px），缩略图与单行信息紧凑排布，与第 1 行主推大卡形成鲜明主次对比 */
+.ca-resume-card.ca-resume-compact {
+  padding: 6px 18px;
+  gap: 12px;
+  border-top: 1px solid var(--border-faint);
+  background: color-mix(in srgb, var(--bg-sunken) 35%, transparent);
+}
+
+.ca-resume-cover {
+  position: relative;
+  flex: 0 0 auto;
+  width: 156px;
+  aspect-ratio: 16 / 9;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--stage);
+  box-shadow:
+    inset 0 0 0 0.5px rgb(255 255 255 / 0.22),
+    0 8px 18px -6px rgb(0 0 0 / 0.24);
+}
+
+.ca-resume-card.ca-resume-compact .ca-resume-cover {
+  width: 56px;
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 0.5px rgb(255 255 255 / 0.18);
+}
+
+.ca-resume-card.ca-resume-compact .ca-resume-cover .ov-bar {
+  height: 3px;
+}
+
+.ca-resume-card.ca-resume-compact .ca-resume-body {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* 紧凑附行右侧已有「继续学习」胶囊，隐藏小缩略图中央的重叠播放圆钮（#03） */
+.ca-resume-card.ca-resume-compact .ca-resume-play {
+  display: none;
+}
+
+.ca-resume-play {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  color: #fff;
+}
+
+.ca-resume-play > svg {
+  box-sizing: content-box;
+  padding: 7px;
+  border-radius: 999px;
+  background: rgb(21 25 28 / 0.52);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  transition: transform 0.2s var(--ease), background 0.2s;
+}
+
+.ca-resume-course {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-2xs);
+  line-height: var(--lh-2xs);
+  font-weight: 600;
+  color: var(--accent-text);
+}
+
+.ca-resume-card.ca-resume-compact .ca-resume-course {
+  flex: 0 0 auto;
+  max-width: 140px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent-weak) 80%, transparent);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.ca-resume-title {
+  margin-top: 2px;
+  font-size: 15px;
+  line-height: 1.4;
+  font-weight: 600;
+  color: var(--text-1);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.ca-resume-card.ca-resume-compact .ca-resume-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-top: 0;
+  display: block;
+  font-size: 13px;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ca-resume-pos {
+  display: block;
+  margin-top: 4px;
+  font-size: var(--fs-xs);
+  line-height: var(--lh-xs);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.ca-resume-card.ca-resume-compact .ca-resume-pos {
+  flex: 0 0 auto;
+  margin-top: 0;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.ca-resume-cta {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 15px;
+  border-radius: 999px;
+  background: var(--grad-accent);
+  color: var(--on-accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.34),
+    0 6px 16px -4px rgb(24 52 46 / 0.32),
+    0 1px 3px rgb(0 0 0 / 0.12);
+  transition: background var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+
+.ca-resume-card.ca-resume-compact .ca-resume-cta {
+  height: 25px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  background: var(--accent-weak);
+  color: var(--accent-text);
+  box-shadow: none;
+}
+
+/* v2 §5.2 全部课程（Apple Music 专辑封面级立体质感）：
+   12px 精裁圆角 + 135° 黑胶亚克力斜向微光 + 立体多层漫射底影 + 悬停高透磨砂播放钮 */
+.ca-course-grid {
+  display: grid;
+  gap: 22px 20px;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+}
+
+.ca-course-card {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-radius: 12px;
+  padding: 0;
+  cursor: pointer;
+}
+
+.ca-course-cover {
+  position: relative;
+  aspect-ratio: 16 / 10;
+  width: 100%;
+  display: grid;
+  overflow: hidden;
+  border-radius: 12px;
+  border: 1px solid rgb(28 30 27 / 0.1);
+  background: #2b584e;
+  box-shadow:
+    inset 10px 0 14px -8px rgb(0 0 0 / 0.34),
+    inset 3px 0 0 rgb(255 255 255 / 0.18),
+    inset 0 1px 0 rgb(255 255 255 / 0.34),
+    0 12px 26px -8px rgb(18 22 20 / 0.16),
+    0 3px 8px -2px rgb(18 22 20 / 0.08);
+  transition:
+    transform var(--dur) var(--ease),
+    box-shadow var(--dur) var(--ease);
+}
+
+.ca-course-cover[data-tiles="4"] {
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+}
+
+/* 还没有视频封面的课程：同色相的低饱和浅底 + 与视频封面同款的同心圆纹样，
+   大字用同色相深色——放在真实封面旁边不再是一块高饱和色块。 */
+.ca-course-cover[data-tiles="0"] {
+  --tint: var(--course-hue, 220);
+  place-items: center;
+  background:
+    repeating-radial-gradient(
+      circle at 82% 28%,
+      hsl(var(--tint) 40% 50% / 0.07) 0 1px,
+      transparent 1px 22px
+    ),
+    radial-gradient(circle at 82% 28%, hsl(var(--tint) 60% 70% / 0.28), transparent 55%),
+    linear-gradient(140deg, hsl(var(--tint) 38% 94%), hsl(calc(var(--tint) + 24) 32% 86%));
+}
+
+.ca-course-cover[data-tiles="0"] .ca-course-initial {
+  color: hsl(var(--tint) 34% 38%);
+  text-shadow: none;
+}
+
+[data-theme="dark"] .ca-course-cover[data-tiles="0"] {
+  background:
+    repeating-radial-gradient(
+      circle at 82% 28%,
+      hsl(var(--tint) 40% 70% / 0.06) 0 1px,
+      transparent 1px 22px
+    ),
+    radial-gradient(circle at 82% 28%, hsl(var(--tint) 50% 45% / 0.25), transparent 55%),
+    linear-gradient(140deg, hsl(var(--tint) 22% 22%), hsl(calc(var(--tint) + 24) 20% 16%));
+}
+
+[data-theme="dark"] .ca-course-cover[data-tiles="0"] .ca-course-initial {
+  color: hsl(var(--tint) 40% 76%);
+}
+
+.ca-course-cover::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+  background: linear-gradient(
+    135deg,
+    rgb(255 255 255 / 0.22) 0%,
+    rgb(255 255 255 / 0.05) 36%,
+    transparent 62%
+  );
+}
+
+.ca-course-card[data-folio="0"] .ca-course-cover {
+  border-bottom: 3px solid var(--folio-0);
+}
+.ca-course-card[data-folio="1"] .ca-course-cover {
+  border-bottom: 3px solid var(--folio-1);
+}
+.ca-course-card[data-folio="2"] .ca-course-cover {
+  border-bottom: 3px solid var(--folio-2);
+}
+.ca-course-card[data-folio="3"] .ca-course-cover {
+  border-bottom: 3px solid var(--folio-3);
+}
+
+.ca-course-cover-play {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease);
+}
+
+.ca-course-cover-play > svg {
+  box-sizing: content-box;
+  padding: 10px;
+  border-radius: 999px;
+  background: rgb(20 22 20 / 0.54);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.38),
+    inset 0 0 0 0.5px rgb(255 255 255 / 0.24),
+    0 8px 20px rgb(0 0 0 / 0.32);
+  -webkit-backdrop-filter: blur(14px) saturate(190%);
+  backdrop-filter: blur(14px) saturate(190%);
+}
+
+.ca-course-tile {
+  position: relative;
+  overflow: hidden;
+}
+
+.ca-course-typographic {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 16px 18px;
+  color: rgb(255 255 255 / 0.94);
+}
+
+.ca-course-initial {
+  font-size: 34px;
+  font-weight: 700;
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+  color: rgb(255 255 255 / 0.94);
+}
+
+.ca-course-typo-sub {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: rgb(255 255 255 / 0.72);
+}
+
+.ca-course-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 34px 2px 2px;
+}
+
+.ca-course-name {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 15px;
+  line-height: 1.38;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-1);
+}
+
+.ca-course-meta {
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.ca-course-progress {
+  margin-top: 6px;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--bg-sunken);
+}
+
+.ca-course-progress > i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--grad-accent);
+}
+
+/* v2 §6.3 课程详情页顶部专辑封面缩略 */
+.ca-course-album-art {
+  position: relative;
+  width: 68px;
+  height: 46px;
+  flex: 0 0 auto;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--glass-border-outer);
+  box-shadow: var(--shadow-raise);
+  display: grid;
+  place-items: center;
+  color: rgb(255 255 255 / 0.94);
+  font-size: 18px;
+  font-weight: 700;
+}
+
+@media (max-width: 640px) {
+  .ca-course-album-art {
+    width: 48px;
+    height: 34px;
+    font-size: 14px;
+  }
+}
+
+@media (hover: hover) {
+  .ca-resume-card:hover {
+    background: var(--surface-card-hover);
+  }
+  .ca-course-card:hover .ca-course-cover {
+    transform: translateY(-2.5px);
+    box-shadow: var(--shadow-card-hover);
+  }
+  .ca-course-card:hover .ca-course-cover-play {
+    opacity: 1;
+  }
+  .ca-resume-card:hover .ca-resume-play > svg {
+    transform: scale(1.06);
+    background: var(--accent);
+  }
+  .ca-course-tile img,
+  .ca-resume-cover img {
+    transition: transform 0.5s var(--ease);
+  }
+  .ca-course-card:hover .ca-course-tile img,
+  .ca-resume-card:hover .ca-resume-cover img {
+    transform: scale(1.04);
+  }
+}
+
+/* 打开了「⋯」菜单或改名框的那一项要压过后面的卡片 */
+.ca-grid > :has([data-video-menu][aria-expanded="true"], [role="dialog"]),
+.ca-list > :has([data-video-menu][aria-expanded="true"], [role="dialog"]) {
+  position: relative;
+  z-index: 30;
+}

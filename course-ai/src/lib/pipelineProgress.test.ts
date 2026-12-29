@@ -1,0 +1,190 @@
+import { describe, expect, it } from "vitest";
+import i18n from "@/i18n";
+import {
+  currentStage,
+  overallProgress,
+  PIPELINE_STAGES,
+  stageMessage,
+  type StageJob,
+} from "./pipelineProgress";
+
+function jobs(...list: StageJob[]): Record<string, StageJob> {
+  return Object.fromEntries(list.map((job) => [job.stage, job]));
+}
+
+const done = (stage: string): StageJob => ({ stage, status: "done", progress: 1 });
+
+describe("处理队列的整体进度", () => {
+  it("语音识别做完不等于处理完", () => {
+    // 这是队列此前的核心问题：它只看 audio 和 asr，识别一结束就显示 100%，
+    // 而后面还有六七个阶段在跑。
+    const state = jobs(
+      done("audio"),
+      done("asr"),
+      { stage: "chapters", status: "running", progress: 0.5 },
+      { stage: "summary", status: "pending", progress: 0 },
+      { stage: "notes", status: "pending", progress: 0 },
+      { stage: "quiz", status: "pending", progress: 0 },
+      { stage: "mindmap", status: "pending", progress: 0 },
+    );
+
+    expect(overallProgress(state)).toBeLessThan(0.5);
+    expect(currentStage(state)?.stage).toBe("chapters");
+  });
+
+  it("阶段内的进度会推动整体进度", () => {
+    const before = jobs(done("audio"), {
+      stage: "asr",
+      status: "running",
+      progress: 0.9,
+    });
+    const after = jobs(done("audio"), {
+      stage: "asr",
+      status: "running",
+      progress: 0.99,
+    });
+
+    // AI 纠错那一段现在逐批上报，整体进度也就跟着走，而不是长时间不动。
+    expect(overallProgress(after)).toBeGreaterThan(overallProgress(before));
+  });
+
+  it("跳过的阶段按做完算", () => {
+    // 没配大模型时那五步整体跳过。若按未完成计，视频会永远停在四成，
+    // 可它其实已经处理到头了。
+    const state = jobs(...PIPELINE_STAGES.map(done),
+      { stage: "chapters", status: "canceled", progress: 0, message: "未配置大模型，已跳过自动生成（可在设置→大模型配置后手动生成）" },
+      { stage: "summary", status: "canceled", progress: 0, message: "未配置大模型，已跳过自动生成（可在设置→大模型配置后手动生成）" });
+
+    expect(overallProgress(state)).toBe(1);
+  });
+
+  it("断点续跑跳过抽音轨也算做完", () => {
+    // 已有文稿时那条捷径会把「提取音频」按跳过收口。若不认这个文案，
+    // 一条真的处理完的视频进度条永远差一格。
+    const state = jobs(...PIPELINE_STAGES.map(done), {
+      stage: "audio",
+      status: "canceled",
+      progress: 0,
+      message: "已有文稿，无需抽音轨",
+    });
+
+    expect(overallProgress(state)).toBe(1);
+  });
+
+  it("失败的阶段不计入完成度，且会盖过后面还没开始的阶段", () => {
+    // 失败的那一步排在待处理的前面：要显示的是错误原因，而不是「生成脑图 等待中」。
+    const state = jobs(
+      done("audio"),
+      { stage: "asr", status: "failed", progress: 0, message: "识别服务返回 500" },
+      { stage: "mindmap", status: "pending", progress: 0 },
+    );
+
+    expect(overallProgress(state)).toBeCloseTo(1 / 10);
+    expect(currentStage(state)?.stage).toBe("asr");
+    expect(stageMessage(currentStage(state))).toBe("识别服务返回 500");
+  });
+
+  it("待处理的阶段按流水线顺序挑，不按对象键的顺序", () => {
+    // 都还没开始时，该显示的是「生成章节」而不是排在它后面的任何一个。
+    // 键的插入顺序刻意反着来，逼出真正的排序。
+    const state = jobs(
+      { stage: "mindmap", status: "pending", progress: 0 },
+      { stage: "quiz", status: "pending", progress: 0 },
+      { stage: "chapters", status: "pending", progress: 0 },
+      done("audio"),
+      done("asr"),
+    );
+
+    expect(currentStage(state)?.stage).toBe("chapters");
+  });
+
+  it("正在跑的阶段优先于还没开始的", () => {
+    const state = jobs(
+      done("audio"),
+      { stage: "asr", status: "running", progress: 0.3 },
+      { stage: "summary", status: "pending", progress: 0 },
+    );
+
+    expect(currentStage(state)?.stage).toBe("asr");
+  });
+
+  it("没有细节时退回阶段名，而不是显示后端的英文 stage", () => {
+    expect(stageMessage({ stage: "quiz", status: "running", progress: 0.5 })).toBe(
+      "生成练习题",
+    );
+    expect(
+      stageMessage({
+        stage: "asr",
+        status: "running",
+        progress: 0.93,
+        message: "AI 纠正文稿 3/12 段",
+      }),
+    ).toBe("AI 纠正文稿 3/12 段");
+  });
+
+  it("什么都没有时是 0，不是 NaN", () => {
+    expect(overallProgress({})).toBe(0);
+    expect(stageMessage(currentStage({}))).toBe("等待中");
+  });
+
+  it("停止或部分取消不冒充完成，逐条载入阶段不会让进度回退", () => {
+    const partial = jobs(done("audio"));
+    expect(overallProgress(partial)).toBeCloseTo(0.1);
+    partial.asr = { stage: "asr", status: "canceled", progress: 0.99, message: "已取消" };
+    expect(overallProgress(partial)).toBeCloseTo(0.1);
+    partial.slides_ocr = { stage: "slides_ocr", status: "canceled", progress: 0.7, message: "已取消，3 页已认出" };
+    expect(overallProgress(partial)).toBeCloseTo(0.1);
+    partial.slides = done("slides");
+    expect(overallProgress(partial)).toBeCloseTo(0.2);
+  });
+
+  it("英文界面翻译阶段、等待和已知的后端进度", () => {
+    const t = i18n.getFixedT("en");
+    expect(stageMessage(undefined, t)).toBe("Waiting");
+    expect(stageMessage({ stage: "quiz", status: "pending", progress: 0 }, t)).toBe(
+      "Generating quiz",
+    );
+    expect(
+      stageMessage(
+        {
+          stage: "asr",
+          status: "running",
+          progress: 0.95,
+          message: "AI 纠正文稿 3/12 段",
+        },
+        t,
+      ),
+    ).toBe("Correcting transcript with AI, segment 3 of 12");
+  });
+
+  it("英文界面不会原样显示未知的中文运行细节，但失败仍保留诊断", () => {
+    const t = i18n.getFixedT("en");
+    expect(
+      stageMessage(
+        { stage: "asr", status: "running", progress: 0.4, message: "新的后端内部步骤" },
+        t,
+      ),
+    ).toBe("Transcribing audio");
+    expect(
+      stageMessage(
+        { stage: "asr", status: "failed", progress: 0.4, message: "provider error 500" },
+        t,
+      ),
+    ).toBe("Transcribing audio failed: provider error 500");
+  });
+
+  it("英文界面会本地化重启中断错误", () => {
+    const t = i18n.getFixedT("en");
+    expect(
+      stageMessage(
+        {
+          stage: "asr",
+          status: "failed",
+          progress: 0,
+          message: "应用已重启，处理被中断，请重试",
+        },
+        t,
+      ),
+    ).toBe("Processing was interrupted when the app restarted. Retry this task.");
+  });
+});
